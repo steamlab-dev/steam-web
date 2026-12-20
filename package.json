@@ -1,6 +1,6 @@
 {
   "name": "@steamlab/steam-web",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "Interact with steamcommunity.com.",
   "type": "module",
   "engines": {

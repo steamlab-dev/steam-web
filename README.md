@@ -30,41 +30,32 @@ const steamWeb = new SteamWeb();
 const session = await steamWeb.login(token);
 ```
 
-### connect through proxy
+### connect through proxy (built-in, zero dependencies)
 
-`steam-web` delegates proxy support to Node.js native `fetch` via the `dispatcher` option (zero runtime dependencies).
-
-#### HTTP / HTTPS proxy (`undici`)
+Pass the same `proxy` object shape used by `@steamlab/steam-client`. `steam-web` uses a lightweight built-in keep-alive tunnel dispatcher (`http`, `https`, and `socks5`) with zero runtime dependencies.
 
 ```javascript
 import SteamWeb from "@steamlab/steam-web";
-import { ProxyAgent } from "undici";
 
-const dispatcher = new ProxyAgent("https://user:password@proxy.example.com:8443");
-
-const steamWeb = new SteamWeb({ dispatcher });
-const session = await steamWeb.login(token);
-```
-
-#### SOCKS5 proxy (`fetch-socks`)
-
-Node's `fetch` and `undici`'s `ProxyAgent` do not support SOCKS5 natively. Pass a SOCKS-compatible `undici` dispatcher instead:
-
-```javascript
-import SteamWeb from "@steamlab/steam-web";
-import { socksDispatcher } from "fetch-socks";
-
-const dispatcher = socksDispatcher({
-  type: 5,
-  host: "proxy.example.com",
-  port: 1080,
-  userId: "user",
-  password: "password",
+const steamWeb = new SteamWeb({
+  proxy: {
+    protocol: "socks5", // or "http" | "https"
+    host: "proxy.example.com",
+    port: 1080,
+    username: "user", // optional
+    password: "password", // optional
+  },
 });
 
-const steamWeb = new SteamWeb({ dispatcher });
-const session = await steamWeb.login(token);
+try {
+  const session = await steamWeb.login(token);
+  const games = await steamWeb.getFarmableGames();
+} finally {
+  steamWeb.close(); // closes idle keep-alive proxy sockets (also supports `using`)
+}
 ```
+
+You can still pass a custom `dispatcher?: FetchDispatcher` (e.g. `undici`'s `ProxyAgent` or `fetch-socks`'s `socksDispatcher`) instead of `proxy`. Do not pass both `proxy` and `dispatcher`.
 
 ### Re-use previous session to skip login
 
@@ -85,45 +76,61 @@ await steamWeb.setSession(session);
   setSession(session: Session): Promise<void>;
 
   /**
+   * Immediately closes idle keep-alive proxy sockets created from `options.proxy`.
+   * Leaves caller-supplied `options.dispatcher` untouched and keeps session cookies.
+   */
+  close(): void;
+
+  /**
+   * Offline check (zero network traffic) for whether an unexpired session is currently loaded.
+   */
+  hasValidSession(): boolean;
+
+  /**
    * Login to Steamcommunity.com
    * token: access_token or refresh_token
    */
-  login(token: string): Promise<Session>;
+  login(token: string, options?: RequestOptions): Promise<Session>;
 
   /**
    * Logout and destroy cookies
    */
-  logout(): Promise<void>;
+  logout(options?: RequestOptions): Promise<void>;
 
   /**
-   * Get games with cards left to farm
+   * Get games with cards left to farm (stops pagination early on page 1 when possible)
    */
-  getFarmableGames(): Promise<FarmableGame[]>;
+  getFarmableGames(options?: RequestOptions): Promise<FarmableGame[]>;
+
+  /**
+   * Fetch card drop status for a single game via its lightweight gamecards page
+   */
+  getGameCardDrops(appId: number, options?: RequestOptions): Promise<FarmableGame | null>;
 
   /**
    * Get cards inventory
    */
-  getCardsInventory(): Promise<Item[]>;
+  getCardsInventory(options?: RequestOptions): Promise<Item[]>;
 
   /**
    * Change account profile avatar
    */
-  changeAvatar(avatarURL: string): Promise<string>;
+  changeAvatar(avatarURL: string, options?: RequestOptions): Promise<string>;
 
   /**
    * Clear account's previous aliases
    */
-  clearAliases(): Promise<void>;
+  clearAliases(options?: RequestOptions): Promise<void>;
 
   /**
    * Change account's privacy settings
    */
-  changePrivacy(privacy: ProfilePrivacy): Promise<void>;
+  changePrivacy(privacy: ProfilePrivacy, options?: RequestOptions): Promise<void>;
 
   /**
    * Get avatar frame
    */
-  getAvatarFrame(): Promise<string | null>;
+  getAvatarFrame(options?: RequestOptions): Promise<string | null>;
 ```
 
 ## Testing

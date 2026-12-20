@@ -183,22 +183,20 @@ export function assertCookieNotExpired(cookieValue: string): void {
   }
 }
 
-export function parseBadgesPage(
-  html: string,
-  out: FarmableGame[] = [],
-): { games: FarmableGame[]; totalPages: number } {
+interface BadgeRowFields {
+  seenProgress: boolean;
+  progressText: string;
+  playtimeText: string;
+  titleText: string;
+  droppedCards: number;
+}
+
+function createBadgeFieldTracker(html: string) {
   let loggedOut = false;
   let seenFirstActionLink = false;
   let firstActionLinkDepth = -1;
   let firstActionLinkText = "";
 
-  let totalPages = 1;
-  let pageLinkDepth = -1;
-  let pageLinkText = "";
-
-  let badgeDepth = -1;
-  let appId = 0;
-  let seenOverlay = false;
   let seenProgress = false;
   let seenPlaytime = false;
   let seenTitle = false;
@@ -214,54 +212,191 @@ export function parseBadgesPage(
   let headerText = "";
   let droppedCards = 0;
 
+  return {
+    checkActionLink(
+      tag: string,
+      attrsStart: number,
+      attrsEnd: number,
+      classStart: number,
+      classEnd: number,
+      depth: number,
+      isVoid: boolean,
+    ): false | undefined {
+      if (!hasClass(html, classStart, classEnd, "global_action_link")) {
+        return undefined;
+      }
+      if (!seenFirstActionLink) {
+        seenFirstActionLink = true;
+        if (!isVoid) {
+          firstActionLinkDepth = depth;
+        }
+      }
+      if (tag === "a") {
+        const href = getAttr(html, attrsStart, attrsEnd, "href");
+        if (href?.includes("/login")) {
+          loggedOut = true;
+          return false;
+        }
+      }
+      return undefined;
+    },
+
+    onFieldOpen(classStart: number, classEnd: number, depth: number, isVoid: boolean): void {
+      if (titleDepth !== -1 && excludeTitleDepth === -1) {
+        if (hasClass(html, classStart, classEnd, "badge_view_details") && !isVoid) {
+          excludeTitleDepth = depth;
+        }
+      }
+      if (!seenProgress && hasClass(html, classStart, classEnd, "progress_info_bold")) {
+        seenProgress = true;
+        if (!isVoid) {
+          progressDepth = depth;
+          progressText = "";
+        }
+      }
+      if (!seenPlaytime && hasClass(html, classStart, classEnd, "badge_title_stats_playtime")) {
+        seenPlaytime = true;
+        if (!isVoid) {
+          playtimeDepth = depth;
+          playtimeText = "";
+        }
+      }
+      if (!seenTitle && hasClass(html, classStart, classEnd, "badge_title")) {
+        seenTitle = true;
+        if (!isVoid) {
+          titleDepth = depth;
+          titleText = "";
+        }
+      }
+      if (headerDepth === -1 && hasClass(html, classStart, classEnd, "card_drop_info_header")) {
+        if (!isVoid) {
+          headerDepth = depth;
+          headerText = "";
+        }
+      }
+    },
+
+    wantText: (): boolean =>
+      firstActionLinkDepth !== -1 ||
+      progressDepth !== -1 ||
+      playtimeDepth !== -1 ||
+      (titleDepth !== -1 && excludeTitleDepth === -1) ||
+      headerDepth !== -1,
+
+    onText(text: string): void {
+      if (firstActionLinkDepth !== -1) firstActionLinkText += text;
+      if (progressDepth !== -1) progressText += text;
+      if (playtimeDepth !== -1) playtimeText += text;
+      if (titleDepth !== -1 && excludeTitleDepth === -1) titleText += text;
+      if (headerDepth !== -1) headerText += text;
+    },
+
+    onClose(depth: number): false | undefined {
+      if (depth === firstActionLinkDepth) {
+        firstActionLinkDepth = -1;
+        if (firstActionLinkText.toLowerCase().includes("login")) {
+          loggedOut = true;
+          return false;
+        }
+      }
+      if (depth === excludeTitleDepth) excludeTitleDepth = -1;
+      if (depth === titleDepth) titleDepth = -1;
+      if (depth === playtimeDepth) playtimeDepth = -1;
+      if (depth === progressDepth) progressDepth = -1;
+      if (depth === headerDepth) {
+        headerDepth = -1;
+        if (headerText.includes("Card drops received")) {
+          droppedCards = parseFirstNumber(headerText);
+        }
+      }
+      return undefined;
+    },
+
+    resetRow(): void {
+      seenProgress = false;
+      seenPlaytime = false;
+      seenTitle = false;
+      progressDepth = -1;
+      progressText = "";
+      playtimeDepth = -1;
+      playtimeText = "";
+      titleDepth = -1;
+      titleText = "";
+      excludeTitleDepth = -1;
+      headerDepth = -1;
+      headerText = "";
+      droppedCards = 0;
+    },
+
+    snapshot(): BadgeRowFields {
+      return { seenProgress, progressText, playtimeText, titleText, droppedCards };
+    },
+
+    assertLoggedIn(): void {
+      if (
+        loggedOut ||
+        (firstActionLinkDepth !== -1 && firstActionLinkText.toLowerCase().includes("login"))
+      ) {
+        throw new SteamWebError(ERRORS.NOT_LOGGEDIN);
+      }
+    },
+  };
+}
+
+function toFarmableGame(appId: number, fields: BadgeRowFields): FarmableGame {
+  const remainingCards = parseFirstInt(fields.progressText);
+  const playTime = fields.playtimeText.includes("hrs on record")
+    ? parseFirstNumber(fields.playtimeText)
+    : 0;
+  const name = fields.titleText.replaceAll("\u00A0", " ").trim();
+  return { name, appId, playTime, remainingCards, droppedCards: fields.droppedCards };
+}
+
+export function parseBadgesPage(
+  html: string,
+  out: FarmableGame[] = [],
+): { games: FarmableGame[]; totalPages: number; sawNonFarmableGameBadge: boolean } {
+  const tracker = createBadgeFieldTracker(html);
+
+  let totalPages = 1;
+  let pageLinkDepth = -1;
+  let pageLinkText = "";
+  let sawNonFarmableGameBadge = false;
+
+  let badgeDepth = -1;
+  let appId = 0;
+  let seenOverlay = false;
+
   const finishBadgeRow = (): void => {
-    if (seenProgress && appId > 0 && progressText.toLowerCase().includes("card")) {
-      const remainingCards = parseFirstInt(progressText);
-      if (remainingCards > 0) {
-        const playTime = playtimeText.includes("hrs on record")
-          ? parseFirstNumber(playtimeText)
-          : 0;
-        const name = titleText.replaceAll("\u00A0", " ").trim();
-        out.push({ name, appId, playTime, remainingCards, droppedCards });
+    const fields = tracker.snapshot();
+    if (appId > 0) {
+      if (fields.seenProgress && fields.progressText.toLowerCase().includes("card")) {
+        const game = toFarmableGame(appId, fields);
+        if (game.remainingCards > 0) {
+          out.push(game);
+        } else {
+          sawNonFarmableGameBadge = true;
+        }
+      } else {
+        sawNonFarmableGameBadge = true;
       }
     }
 
     badgeDepth = -1;
     appId = 0;
     seenOverlay = false;
-    seenProgress = false;
-    seenPlaytime = false;
-    seenTitle = false;
-    progressDepth = -1;
-    progressText = "";
-    playtimeDepth = -1;
-    playtimeText = "";
-    titleDepth = -1;
-    titleText = "";
-    excludeTitleDepth = -1;
-    headerDepth = -1;
-    headerText = "";
-    droppedCards = 0;
+    tracker.resetRow();
   };
 
   scanHtml(html, {
     onOpen(tag, attrsStart, attrsEnd, classStart, classEnd, depth, isVoid) {
       if (classStart === -1) return undefined;
 
-      if (hasClass(html, classStart, classEnd, "global_action_link")) {
-        if (!seenFirstActionLink) {
-          seenFirstActionLink = true;
-          if (!isVoid) {
-            firstActionLinkDepth = depth;
-          }
-        }
-        if (tag === "a") {
-          const href = getAttr(html, attrsStart, attrsEnd, "href");
-          if (href?.includes("/login")) {
-            loggedOut = true;
-            return false;
-          }
-        }
+      if (
+        tracker.checkActionLink(tag, attrsStart, attrsEnd, classStart, classEnd, depth, isVoid) ===
+        false
+      ) {
+        return false;
       }
 
       if (pageLinkDepth === -1 && hasClass(html, classStart, classEnd, "pagelink")) {
@@ -278,13 +413,6 @@ export function parseBadgesPage(
         return undefined;
       }
 
-      // Inside a badge_row
-      if (titleDepth !== -1 && excludeTitleDepth === -1) {
-        if (hasClass(html, classStart, classEnd, "badge_view_details") && !isVoid) {
-          excludeTitleDepth = depth;
-        }
-      }
-
       if (!seenOverlay && hasClass(html, classStart, classEnd, "badge_row_overlay")) {
         seenOverlay = true;
         const href = getAttr(html, attrsStart, attrsEnd, "href");
@@ -293,66 +421,19 @@ export function parseBadgesPage(
         }
       }
 
-      if (!seenProgress && hasClass(html, classStart, classEnd, "progress_info_bold")) {
-        seenProgress = true;
-        if (!isVoid) {
-          progressDepth = depth;
-          progressText = "";
-        }
-      }
-
-      if (!seenPlaytime && hasClass(html, classStart, classEnd, "badge_title_stats_playtime")) {
-        seenPlaytime = true;
-        if (!isVoid) {
-          playtimeDepth = depth;
-          playtimeText = "";
-        }
-      }
-
-      if (!seenTitle && hasClass(html, classStart, classEnd, "badge_title")) {
-        seenTitle = true;
-        if (!isVoid) {
-          titleDepth = depth;
-          titleText = "";
-        }
-      }
-
-      if (headerDepth === -1 && hasClass(html, classStart, classEnd, "card_drop_info_header")) {
-        if (!isVoid) {
-          headerDepth = depth;
-          headerText = "";
-        }
-      }
-
+      tracker.onFieldOpen(classStart, classEnd, depth, isVoid);
       return undefined;
     },
 
-    wantText: () =>
-      firstActionLinkDepth !== -1 ||
-      pageLinkDepth !== -1 ||
-      progressDepth !== -1 ||
-      playtimeDepth !== -1 ||
-      (titleDepth !== -1 && excludeTitleDepth === -1) ||
-      headerDepth !== -1,
+    wantText: () => pageLinkDepth !== -1 || tracker.wantText(),
 
     onText(text) {
-      if (firstActionLinkDepth !== -1) firstActionLinkText += text;
       if (pageLinkDepth !== -1) pageLinkText += text;
-      if (progressDepth !== -1) progressText += text;
-      if (playtimeDepth !== -1) playtimeText += text;
-      if (titleDepth !== -1 && excludeTitleDepth === -1) titleText += text;
-      if (headerDepth !== -1) headerText += text;
+      tracker.onText(text);
       return undefined;
     },
 
     onClose(_tag, depth) {
-      if (depth === firstActionLinkDepth) {
-        firstActionLinkDepth = -1;
-        if (firstActionLinkText.toLowerCase().includes("login")) {
-          loggedOut = true;
-          return false;
-        }
-      }
       if (depth === pageLinkDepth) {
         pageLinkDepth = -1;
         const pageNum = parseFirstInt(pageLinkText);
@@ -360,23 +441,8 @@ export function parseBadgesPage(
           totalPages = pageNum;
         }
       }
-      if (depth === excludeTitleDepth) {
-        excludeTitleDepth = -1;
-      }
-      if (depth === titleDepth) {
-        titleDepth = -1;
-      }
-      if (depth === playtimeDepth) {
-        playtimeDepth = -1;
-      }
-      if (depth === progressDepth) {
-        progressDepth = -1;
-      }
-      if (depth === headerDepth) {
-        headerDepth = -1;
-        if (headerText.includes("Card drops received")) {
-          droppedCards = parseFirstNumber(headerText);
-        }
+      if (tracker.onClose(depth) === false) {
+        return false;
       }
       if (depth === badgeDepth) {
         finishBadgeRow();
@@ -385,14 +451,48 @@ export function parseBadgesPage(
     },
   });
 
-  if (
-    loggedOut ||
-    (firstActionLinkDepth !== -1 && firstActionLinkText.toLowerCase().includes("login"))
-  ) {
-    throw new SteamWebError(ERRORS.NOT_LOGGEDIN);
+  tracker.assertLoggedIn();
+  return { games: out, totalPages, sawNonFarmableGameBadge };
+}
+
+export function parseGameCardPage(html: string, appId: number): FarmableGame | null {
+  const tracker = createBadgeFieldTracker(html);
+
+  scanHtml(html, {
+    onOpen(tag, attrsStart, attrsEnd, classStart, classEnd, depth, isVoid) {
+      if (classStart === -1) return undefined;
+
+      if (
+        tracker.checkActionLink(tag, attrsStart, attrsEnd, classStart, classEnd, depth, isVoid) ===
+        false
+      ) {
+        return false;
+      }
+
+      tracker.onFieldOpen(classStart, classEnd, depth, isVoid);
+      return undefined;
+    },
+
+    wantText: () => tracker.wantText(),
+
+    onText(text) {
+      tracker.onText(text);
+      return undefined;
+    },
+
+    onClose(_tag, depth) {
+      return tracker.onClose(depth);
+    },
+  });
+
+  tracker.assertLoggedIn();
+
+  const fields = tracker.snapshot();
+  if (!fields.seenProgress || !fields.progressText.toLowerCase().includes("card")) {
+    return null;
   }
 
-  return { games: out, totalPages };
+  return toFarmableGame(appId, fields);
 }
 
 export function parseAvatarFrame(html: string): string | null {

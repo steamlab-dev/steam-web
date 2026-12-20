@@ -748,4 +748,209 @@ describe("SteamWeb unit tests", () => {
       });
     });
   });
+
+  describe("bandwidth optimizations, redirects, and lifecycle", () => {
+    it("stops pagination on page 1 when 0 farmable games or a 0-drop game badge is found", async () => {
+      const s = await createAuthenticatedInstance();
+      const emptyPage1 = `
+        <html><body>
+          <a class="global_action_link">Profile</a>
+          <a class="pagelink" href="?p=2">2</a>
+          <div class="badge_row">
+            <a class="badge_row_overlay" href="https://steamcommunity.com/profiles/76561197960410044/badges/1/"></a>
+            <div class="badge_title">Years of Service</div>
+          </div>
+        </body></html>
+      `;
+      const fetchSpy1 = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(new Response(emptyPage1, { status: 200 }));
+
+      await expect(s.getFarmableGames()).resolves.toEqual([]);
+      expect(fetchSpy1).toHaveBeenCalledTimes(1);
+
+      vi.restoreAllMocks();
+      const mixedPage1 = `
+        <html><body>
+          <a class="global_action_link">Profile</a>
+          <a class="pagelink" href="?p=2">2</a>
+          <div class="badge_row">
+            <a class="badge_row_overlay" href="https://steamcommunity.com/profiles/76561197960410044/gamecards/440/"></a>
+            <div class="badge_title">Team Fortress 2</div>
+            <div class="badge_title_stats_playtime">5.0 hrs on record</div>
+            <div class="progress_info_bold">2 card drops remaining</div>
+          </div>
+          <div class="badge_row">
+            <a class="badge_row_overlay" href="https://steamcommunity.com/profiles/76561197960410044/gamecards/570/"></a>
+            <div class="badge_title">Dota 2</div>
+            <div class="progress_info_bold">No card drops remaining</div>
+          </div>
+        </body></html>
+      `;
+      const fetchSpy2 = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(new Response(mixedPage1, { status: 200 }));
+
+      const games = await s.getFarmableGames();
+      expect(games).toHaveLength(1);
+      expect(games[0]?.appId).toBe(440);
+      expect(fetchSpy2).toHaveBeenCalledTimes(1);
+    });
+
+    it("fails fast on 302 redirect to /login and follows same-origin vanity redirects", async () => {
+      const s = await createAuthenticatedInstance();
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 302,
+            headers: { location: "https://steamcommunity.com/login/home/?goto=%2Fbadges" },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 302,
+            headers: { location: "/id/myvanity/badges?l=english&p=1" },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(`<html><body><a class="global_action_link">Profile</a></body></html>`, {
+            status: 200,
+          }),
+        );
+
+      await expect(s.getFarmableGames()).rejects.toMatchObject({
+        name: "steam-web",
+        message: ERRORS.NOT_LOGGEDIN,
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      await expect(s.getFarmableGames()).resolves.toEqual([]);
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      expect(fetchSpy.mock.calls[2]?.[0]).toBe(
+        "https://steamcommunity.com/id/myvanity/badges?l=english&p=1",
+      );
+    });
+
+    it("converts POST to GET without body on 302 redirect", async () => {
+      const s = await createAuthenticatedInstance();
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 302,
+            headers: { location: "https://steamcommunity.com/profiles/76561197960410044/ok" },
+          }),
+        )
+        .mockResolvedValueOnce(new Response('{"success":1}', { status: 200 }));
+
+      await expect(s.changePrivacy("private")).resolves.toBeUndefined();
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const redirectedInit = fetchSpy.mock.calls[1]?.[1];
+      expect(redirectedInit?.method).toBe("GET");
+      expect(redirectedInit?.body).toBeUndefined();
+    });
+
+    it("fetches single-game card drops via getGameCardDrops and validates appId", async () => {
+      const s = await createAuthenticatedInstance();
+      await expect(s.getGameCardDrops(0)).rejects.toThrow("Invalid appId.");
+      await expect(s.getGameCardDrops(-5)).rejects.toThrow("Invalid appId.");
+
+      const farmableHtml = `
+        <html><body>
+          <a class="global_action_link">Profile</a>
+          <div class="badge_title">Portal 2<span class="badge_view_details">View</span></div>
+          <div class="badge_title_stats_playtime">3.2 hrs on record</div>
+          <div class="progress_info_bold">1 card drop remaining</div>
+          <div class="card_drop_info_header">Card drops received: 3</div>
+        </body></html>
+      `;
+      const doneHtml = `
+        <html><body>
+          <a class="global_action_link">Profile</a>
+          <div class="badge_title">Half-Life 2</div>
+          <div class="badge_title_stats_playtime">12.0 hrs on record</div>
+          <div class="progress_info_bold">No card drops remaining</div>
+        </body></html>
+      `;
+      const noCardsHtml = `
+        <html><body>
+          <a class="global_action_link">Profile</a>
+          <div class="badge_title">Some App</div>
+        </body></html>
+      `;
+
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(new Response(farmableHtml, { status: 200 }))
+        .mockResolvedValueOnce(new Response(doneHtml, { status: 200 }))
+        .mockResolvedValueOnce(new Response(noCardsHtml, { status: 200 }));
+
+      await expect(s.getGameCardDrops(620)).resolves.toEqual({
+        name: "Portal 2",
+        appId: 620,
+        playTime: 3.2,
+        remainingCards: 1,
+        droppedCards: 3,
+      });
+      expect(fetchSpy.mock.calls[0]?.[0]).toBe(
+        `https://steamcommunity.com/profiles/${sampleSession.steamid}/gamecards/620?l=english`,
+      );
+
+      await expect(s.getGameCardDrops(220)).resolves.toEqual({
+        name: "Half-Life 2",
+        appId: 220,
+        playTime: 12,
+        remainingCards: 0,
+        droppedCards: 0,
+      });
+      await expect(s.getGameCardDrops(999)).resolves.toBeNull();
+    });
+
+    it("reports hasValidSession offline and honors AbortSignal on requests", async () => {
+      const s = new SteamWeb();
+      expect(s.hasValidSession()).toBe(false);
+
+      const validJwt = createFakeJwt({
+        sub: sampleSession.steamid,
+        aud: ["web"],
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      });
+      await s.setSession({
+        steamid: sampleSession.steamid,
+        sessionid: "sess1",
+        cookies: `steamLoginSecure=${encodeURIComponent(`${sampleSession.steamid}||${validJwt}`)}`,
+      });
+      expect(s.hasValidSession()).toBe(true);
+
+      const controller = new AbortController();
+      controller.abort(new Error("cancelled"));
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (_url, init) => {
+        if (init?.signal?.aborted) {
+          throw init.signal.reason;
+        }
+        return new Response("<div></div>", { status: 200 });
+      });
+      await expect(s.getFarmableGames({ signal: controller.signal })).rejects.toThrow("cancelled");
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("rejects specifying both proxy and dispatcher and closes owned proxy without clearing session", async () => {
+      const fakeDispatcher = { dispatch: vi.fn() };
+      expect(
+        () =>
+          new SteamWeb({
+            proxy: { protocol: "http", host: "127.0.0.1", port: 8080 },
+            dispatcher: fakeDispatcher as unknown as NonNullable<RequestInit["dispatcher"]>,
+          }),
+      ).toThrow("Cannot specify both proxy and dispatcher options.");
+
+      const s = new SteamWeb({ proxy: { protocol: "socks5", host: "127.0.0.1", port: 1080 } });
+      await s.setSession(sampleSession);
+      expect(s.hasValidSession()).toBe(true);
+      s.close();
+      expect(s.hasValidSession()).toBe(true);
+      s[Symbol.dispose]();
+    });
+  });
 });

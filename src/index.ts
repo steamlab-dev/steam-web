@@ -7,9 +7,11 @@ import {
   ERRORS,
   parseAvatarFrame,
   parseBadgesPage,
+  parseGameCardPage,
   parseInventoryItems,
   parseJsonSafely,
 } from "./parsers.js";
+import { ProxyFetchDispatcher } from "./proxy-dispatcher.js";
 import SteamWebError from "./SteamWebError.js";
 import type {
   AjaxResponse,
@@ -21,6 +23,7 @@ import type {
   Item,
   Options,
   ProfilePrivacy,
+  RequestOptions,
   Session,
 } from "./types.js";
 
@@ -39,15 +42,18 @@ export type {
   Options,
   Payload,
   ProfilePrivacy,
+  ProxyConfiguration,
+  RequestOptions,
   Session,
 } from "./types.js";
-export { ERRORS, SteamWebError };
+export { ERRORS, ProxyFetchDispatcher, SteamWebError };
 
 const STEAM_COMMUNITY_ORIGIN = "https://steamcommunity.com";
 const STEAM_LOGIN_ORIGIN = "https://login.steampowered.com";
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_REDIRECTS = 5;
 const MAX_AVATAR_BYTES = 1024 * 1024;
 const INVENTORY_APP_ID = "753";
 const INVENTORY_CONTEXT_ID = "6";
@@ -61,6 +67,7 @@ const PRIVACY_LEVELS: Record<ProfilePrivacy, number> = {
 interface InternalRequestInit extends RequestInit {
   includeAuth?: boolean;
   referer?: string;
+  detectLoginRedirect?: boolean;
 }
 
 export default class SteamWeb {
@@ -69,11 +76,49 @@ export default class SteamWeb {
   private readonly cookies = new Map<string, string>();
   private cookieHeader = "";
   private readonly dispatcher?: FetchDispatcher;
+  private readonly ownedDispatcher?: ProxyFetchDispatcher;
   private readonly timeoutMs: number;
 
   constructor(private readonly options?: Options) {
-    this.dispatcher = this.options?.dispatcher;
+    if (this.options?.proxy && this.options?.dispatcher) {
+      throw new SteamWebError("Cannot specify both proxy and dispatcher options.");
+    }
     this.timeoutMs = this.options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (this.options?.proxy) {
+      this.ownedDispatcher = new ProxyFetchDispatcher(this.options.proxy, this.timeoutMs);
+      this.dispatcher = this.ownedDispatcher as unknown as FetchDispatcher;
+    } else {
+      this.dispatcher = this.options?.dispatcher;
+    }
+  }
+
+  /**
+   * Immediately closes any idle keep-alive proxy sockets created from `options.proxy`.
+   * Leaves caller-supplied `options.dispatcher` untouched and does not clear cookies or log out.
+   */
+  close(): void {
+    this.ownedDispatcher?.close();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
+  }
+
+  /**
+   * Offline check (zero network traffic) for whether an unexpired session is currently loaded.
+   */
+  hasValidSession(): boolean {
+    try {
+      assertValidSteamId(this.steamid);
+      const steamLoginSecure = this.cookies.get("steamLoginSecure");
+      if (!steamLoginSecure) {
+        return false;
+      }
+      assertCookieNotExpired(steamLoginSecure);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -110,7 +155,7 @@ export default class SteamWeb {
    * Login to Steamcommunity.com
    * token: access_token or refresh_token
    */
-  async login(token: string): Promise<Session> {
+  async login(token: string, options?: RequestOptions): Promise<Session> {
     const { payload, tokenType } = decodeSteamJwt(token);
     this.steamid = payload.sub;
     this.sessionid = randomBytes(12).toString("hex");
@@ -119,7 +164,7 @@ export default class SteamWeb {
     if (tokenType === "access") {
       await this.loginWithAccessToken(token);
     } else {
-      await this.loginWithRefreshToken(token);
+      await this.loginWithRefreshToken(token, options?.signal);
     }
 
     return {
@@ -132,7 +177,7 @@ export default class SteamWeb {
   /**
    * Logout and destroy cookies
    */
-  async logout(): Promise<void> {
+  async logout(options?: RequestOptions): Promise<void> {
     const params = new URLSearchParams({ sessionid: this.sessionid });
 
     try {
@@ -141,6 +186,7 @@ export default class SteamWeb {
         body: params,
         redirect: "manual",
         referer: `${STEAM_COMMUNITY_ORIGIN}/`,
+        signal: options?.signal,
       });
       this.discardBody(res);
     } finally {
@@ -153,7 +199,7 @@ export default class SteamWeb {
   /**
    * Get games with cards left to farm
    */
-  async getFarmableGames(): Promise<FarmableGame[]> {
+  async getFarmableGames(options?: RequestOptions): Promise<FarmableGame[]> {
     this.requireAuthenticated();
 
     const games: FarmableGame[] = [];
@@ -162,7 +208,7 @@ export default class SteamWeb {
 
     while (page <= totalPages) {
       const url = `${STEAM_COMMUNITY_ORIGIN}/profiles/${this.steamid}/badges?l=english&p=${page}`;
-      const res = await this.request(url);
+      const res = await this.request(url, { signal: options?.signal });
       this.validateRes(res);
       const html = await res.text();
 
@@ -171,8 +217,10 @@ export default class SteamWeb {
 
       if (page === 1) {
         totalPages = parsed.totalPages;
-      } else if (games.length === beforeCount) {
-        // Steam orders badges with remaining card drops first.
+      }
+
+      // Steam orders game badges with remaining card drops first.
+      if (games.length === beforeCount || parsed.sawNonFarmableGameBadge) {
         break;
       }
 
@@ -183,13 +231,30 @@ export default class SteamWeb {
   }
 
   /**
+   * Fetch card drop status for a single game via its lightweight gamecards page.
+   */
+  async getGameCardDrops(appId: number, options?: RequestOptions): Promise<FarmableGame | null> {
+    if (!Number.isInteger(appId) || appId <= 0) {
+      throw new SteamWebError("Invalid appId.");
+    }
+    this.requireAuthenticated();
+
+    const url = `${STEAM_COMMUNITY_ORIGIN}/profiles/${this.steamid}/gamecards/${appId}?l=english`;
+    const res = await this.request(url, { signal: options?.signal });
+    this.validateRes(res);
+    const html = await res.text();
+
+    return parseGameCardPage(html, appId);
+  }
+
+  /**
    * Get avatar frame
    */
-  async getAvatarFrame(): Promise<string | null> {
+  async getAvatarFrame(options?: RequestOptions): Promise<string | null> {
     this.requireAuthenticated();
 
     const url = `${STEAM_COMMUNITY_ORIGIN}/profiles/${this.steamid}`;
-    const res = await this.request(url);
+    const res = await this.request(url, { signal: options?.signal });
     this.validateRes(res);
     const html = await res.text();
 
@@ -199,11 +264,11 @@ export default class SteamWeb {
   /**
    * Get cards inventory
    */
-  async getCardsInventory(): Promise<Item[]> {
+  async getCardsInventory(options?: RequestOptions): Promise<Item[]> {
     this.requireAuthenticated();
 
     const url = `${STEAM_COMMUNITY_ORIGIN}/profiles/${this.steamid}/inventory/json/${INVENTORY_APP_ID}/${INVENTORY_CONTEXT_ID}`;
-    const res = await this.request(url);
+    const res = await this.request(url, { signal: options?.signal });
     if (res.status === 403) {
       this.discardBody(res);
       throw new SteamWebError(ERRORS.NOT_LOGGEDIN);
@@ -229,7 +294,7 @@ export default class SteamWeb {
   /**
    * Change account profile avatar
    */
-  async changeAvatar(avatarURL: string): Promise<string> {
+  async changeAvatar(avatarURL: string, options?: RequestOptions): Promise<string> {
     this.requireAuthenticated();
 
     let parsedUrl: URL;
@@ -248,6 +313,7 @@ export default class SteamWeb {
     const imageRes = await this.request(parsedUrl.toString(), {
       method: "GET",
       includeAuth: false,
+      signal: options?.signal,
     });
 
     if (!imageRes.ok) {
@@ -287,6 +353,7 @@ export default class SteamWeb {
       method: "POST",
       body: form,
       referer: `${STEAM_COMMUNITY_ORIGIN}/profiles/${this.steamid}/edit/avatar`,
+      signal: options?.signal,
     });
     this.validateRes(uploadRes);
     const text = await uploadRes.text();
@@ -302,7 +369,7 @@ export default class SteamWeb {
   /**
    * Clear account's previous aliases
    */
-  async clearAliases(): Promise<void> {
+  async clearAliases(options?: RequestOptions): Promise<void> {
     this.requireAuthenticated();
 
     const url = `${STEAM_COMMUNITY_ORIGIN}/profiles/${this.steamid}/ajaxclearaliashistory/`;
@@ -312,6 +379,7 @@ export default class SteamWeb {
       method: "POST",
       body: params,
       referer: `${STEAM_COMMUNITY_ORIGIN}/profiles/${this.steamid}/`,
+      signal: options?.signal,
     });
     this.validateRes(res);
     const text = await res.text();
@@ -322,7 +390,7 @@ export default class SteamWeb {
   /**
    * Change account's privacy settings
    */
-  async changePrivacy(privacy: ProfilePrivacy): Promise<void> {
+  async changePrivacy(privacy: ProfilePrivacy, options?: RequestOptions): Promise<void> {
     this.requireAuthenticated();
 
     const url = `${STEAM_COMMUNITY_ORIGIN}/profiles/${this.steamid}/ajaxsetprivacy/`;
@@ -344,6 +412,7 @@ export default class SteamWeb {
       method: "POST",
       body: form,
       referer: `${STEAM_COMMUNITY_ORIGIN}/profiles/${this.steamid}/edit/settings`,
+      signal: options?.signal,
     });
     this.validateRes(res);
     const text = await res.text();
@@ -354,7 +423,7 @@ export default class SteamWeb {
   /**
    * Login to Steam with refresh_token via /jwt/finalizelogin and transfer_info
    */
-  private async loginWithRefreshToken(refreshToken: string): Promise<void> {
+  private async loginWithRefreshToken(refreshToken: string, signal?: AbortSignal): Promise<void> {
     let form = new FormData();
     form.append("nonce", refreshToken);
     form.append("sessionid", this.sessionid);
@@ -364,6 +433,8 @@ export default class SteamWeb {
       method: "POST",
       body: form,
       referer: `${STEAM_COMMUNITY_ORIGIN}/`,
+      detectLoginRedirect: false,
+      signal,
     });
     this.validateRes(finalizeRes);
 
@@ -398,6 +469,8 @@ export default class SteamWeb {
       method: "POST",
       body: form,
       referer: `${STEAM_COMMUNITY_ORIGIN}/`,
+      detectLoginRedirect: false,
+      signal,
     });
     this.validateRes(transferRes);
 
@@ -551,7 +624,16 @@ export default class SteamWeb {
   }
 
   private async request(url: string, init: InternalRequestInit = {}): Promise<Response> {
-    const { includeAuth = true, referer, headers: customHeaders, signal, ...rest } = init;
+    const {
+      includeAuth = true,
+      referer,
+      detectLoginRedirect,
+      headers: customHeaders,
+      signal,
+      redirect,
+      ...rest
+    } = init;
+    const checkLoginRedirect = detectLoginRedirect ?? includeAuth;
     const headers = new Headers(customHeaders);
     headers.set("User-Agent", USER_AGENT);
 
@@ -568,17 +650,98 @@ export default class SteamWeb {
       }
     }
 
-    const fetchInit: RequestInit = {
-      ...rest,
-      headers,
-      signal: signal ?? AbortSignal.timeout(this.timeoutMs),
-    };
+    const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
+    const effectiveSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
-    if (this.dispatcher) {
-      fetchInit.dispatcher = this.dispatcher;
+    // For authenticated requests without explicit redirect: "manual", handle redirects manually
+    // so a 302 to /login fails fast without downloading the login HTML over the proxy.
+    if (!includeAuth || redirect === "manual") {
+      const fetchInit: RequestInit = {
+        ...rest,
+        headers,
+        signal: effectiveSignal,
+        ...(redirect ? { redirect } : {}),
+      };
+      if (this.dispatcher) {
+        fetchInit.dispatcher = this.dispatcher;
+      }
+      return fetch(url, fetchInit);
     }
 
-    return fetch(url, fetchInit);
+    let currentUrl = url;
+    let currentMethod = rest.method;
+    let currentBody = rest.body;
+    const currentHeaders = new Headers(headers);
+
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      const fetchInit: RequestInit = {
+        ...rest,
+        method: currentMethod,
+        body: currentBody,
+        headers: currentHeaders,
+        signal: effectiveSignal,
+        redirect: "manual",
+      };
+      if (this.dispatcher) {
+        fetchInit.dispatcher = this.dispatcher;
+      }
+
+      const res = await fetch(currentUrl, fetchInit);
+      if (
+        res.status !== 301 &&
+        res.status !== 302 &&
+        res.status !== 303 &&
+        res.status !== 307 &&
+        res.status !== 308
+      ) {
+        return res;
+      }
+
+      const location = res.headers.get("location");
+      if (!location) {
+        return res;
+      }
+
+      this.discardBody(res);
+
+      let nextUrl: URL;
+      let prevUrl: URL;
+      try {
+        prevUrl = new URL(currentUrl);
+        nextUrl = new URL(location, prevUrl);
+      } catch {
+        throw new SteamWebError("Steam returned an invalid redirect URL.");
+      }
+
+      if (checkLoginRedirect && nextUrl.pathname.toLowerCase().startsWith("/login")) {
+        throw new SteamWebError(ERRORS.NOT_LOGGEDIN);
+      }
+
+      if (hop === MAX_REDIRECTS) {
+        throw new SteamWebError("Too many redirects from Steam.");
+      }
+
+      if (nextUrl.origin !== prevUrl.origin) {
+        currentHeaders.delete("Cookie");
+        currentHeaders.delete("Origin");
+        currentHeaders.delete("Referer");
+      }
+
+      const upperMethod = currentMethod?.toUpperCase() ?? "GET";
+      if (
+        res.status === 303 ||
+        ((res.status === 301 || res.status === 302) && upperMethod === "POST")
+      ) {
+        currentMethod = "GET";
+        currentBody = undefined;
+        currentHeaders.delete("Content-Type");
+        currentHeaders.delete("Content-Length");
+      }
+
+      currentUrl = nextUrl.toString();
+    }
+
+    throw new SteamWebError("Too many redirects from Steam.");
   }
 
   private validateRes(res: Response): void {

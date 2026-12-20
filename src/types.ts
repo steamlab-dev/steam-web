@@ -1,6 +1,19 @@
 export type FetchDispatcher = NonNullable<RequestInit["dispatcher"]>;
 
+export interface ProxyConfiguration {
+  host: string;
+  port: number;
+  protocol: "http" | "https" | "socks5";
+  username?: string;
+  password?: string;
+}
+
+export interface RequestOptions {
+  signal?: AbortSignal;
+}
+
 export interface Options {
+  proxy?: ProxyConfiguration;
   dispatcher?: FetchDispatcher;
   timeoutMs?: number;
 }
