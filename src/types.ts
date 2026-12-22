@@ -49,6 +49,18 @@ export interface Item {
 
 export type ProfilePrivacy = "public" | "friendsOnly" | "private";
 
+export interface PrivacySettings {
+  profile: ProfilePrivacy;
+  inventory: ProfilePrivacy;
+  gifts: ProfilePrivacy;
+  ownedGames: ProfilePrivacy;
+  playtime: ProfilePrivacy;
+  friendsList: ProfilePrivacy;
+  commentPermission?: ProfilePrivacy;
+}
+
+export type AvatarImage = Buffer | Uint8Array;
+
 export interface AvatarUploadResponse {
   success: boolean;
   images: { "0": string; full: string; medium: string };

@@ -1,7 +1,9 @@
+import { deflateSync } from "node:zlib";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import SteamWeb, {
   ERRORS,
   type FarmableGame,
+  type PrivacySettings,
   type ProxyConfiguration,
   type Session,
 } from "../index.js";
@@ -10,8 +12,72 @@ const refreshToken = process.env.REFRESH_TOKEN?.trim();
 const accessToken = process.env.ACCESS_TOKEN?.trim();
 const isExplicitIntegrationRun = process.env.npm_lifecycle_event === "test:integration";
 
-const avatarUrl =
-  "https://avatars.akamai.steamstatic.com/fef49e7fa7e1997310d705b2a6158ff8dc1cdfeb_full.jpg";
+function crc32(data: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of data) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Uint8Array): Buffer {
+  const typeBytes = Buffer.from(type, "ascii");
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.byteLength, 0);
+  const crcBuf = Buffer.alloc(4);
+  const crcInput = Buffer.concat([typeBytes, data]);
+  crcBuf.writeUInt32BE(crc32(crcInput), 0);
+  return Buffer.concat([len, typeBytes, data, crcBuf]);
+}
+
+function createSolidPng(
+  width: number,
+  height: number,
+  rgb: readonly [number, number, number],
+): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB color type
+
+  const rowSize = 1 + width * 3;
+  const raw = Buffer.alloc(rowSize * height);
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * rowSize;
+    raw[rowStart] = 0; // filter: None
+    for (let x = 0; x < width; x += 1) {
+      const px = rowStart + 1 + x * 3;
+      raw[px] = rgb[0];
+      raw[px + 1] = rgb[1];
+      raw[px + 2] = rgb[2];
+    }
+  }
+
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  return Buffer.concat([
+    signature,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+// Valid 184x184 PNG bytes matching Steam's full avatar dimensions without external fetches.
+const sampleAvatarPng = createSolidPng(184, 184, [42, 114, 212]);
+
+const privatePrivacySettings: PrivacySettings = {
+  profile: "private",
+  inventory: "private",
+  gifts: "private",
+  ownedGames: "private",
+  playtime: "private",
+  friendsList: "private",
+  commentPermission: "private",
+};
 
 function readProxyFromEnv(): ProxyConfiguration | undefined {
   const protocol = process.env.PROXY_PROTOCOL?.trim();
@@ -136,11 +202,11 @@ describe.skipIf(!refreshToken)("SteamWeb integration tests (refresh_token)", () 
   });
 
   it("changePrivacy()", async () => {
-    await s.changePrivacy("private");
+    await s.changePrivacy(privatePrivacySettings);
   });
 
   it("changeAvatar() - should return url string", async () => {
-    const result = await s.changeAvatar(avatarUrl);
+    const result = await s.changeAvatar(sampleAvatarPng);
     expect(result).toContain("https");
   });
 
@@ -156,7 +222,16 @@ describe.skipIf(!refreshToken)("SteamWeb integration tests (refresh_token)", () 
       s.setSession({ steamid: session.steamid, sessionid: session.sessionid, cookies: "" }),
     ).rejects.toMatchObject({ name: "steam-web", message: ERRORS.NOT_LOGGEDIN });
 
-    await expect(s.changePrivacy("public")).rejects.toMatchObject({
+    await expect(
+      s.changePrivacy({
+        profile: "public",
+        inventory: "public",
+        gifts: "public",
+        ownedGames: "public",
+        playtime: "public",
+        friendsList: "public",
+      }),
+    ).rejects.toMatchObject({
       name: "steam-web",
       message: ERRORS.NOT_LOGGEDIN,
     });
@@ -181,7 +256,7 @@ describe.skipIf(!refreshToken)("SteamWeb integration tests (refresh_token)", () 
       message: ERRORS.NOT_LOGGEDIN,
     });
 
-    await expect(s.changeAvatar(avatarUrl)).rejects.toMatchObject({
+    await expect(s.changeAvatar(sampleAvatarPng)).rejects.toMatchObject({
       name: "steam-web",
       message: ERRORS.NOT_LOGGEDIN,
     });

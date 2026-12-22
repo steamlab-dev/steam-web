@@ -114,9 +114,10 @@ await steamWeb.setSession(session);
   getCardsInventory(options?: RequestOptions): Promise<Item[]>;
 
   /**
-   * Change account profile avatar
+   * Change account profile avatar from raw JPEG or PNG bytes (max 1024 kB).
+   * Image format is validated from magic bytes.
    */
-  changeAvatar(avatarURL: string, options?: RequestOptions): Promise<string>;
+  changeAvatar(image: AvatarImage, options?: RequestOptions): Promise<string>;
 
   /**
    * Clear account's previous aliases
@@ -124,9 +125,11 @@ await steamWeb.setSession(session);
   clearAliases(options?: RequestOptions): Promise<void>;
 
   /**
-   * Change account's privacy settings
+   * Change account's privacy settings.
+   * All 6 privacy fields are required; `commentPermission` is optional and omitted
+   * when not provided (`"friendsOnly"` = 0, `"public"` = 1, `"private"` = 2).
    */
-  changePrivacy(privacy: ProfilePrivacy, options?: RequestOptions): Promise<void>;
+  changePrivacy(settings: PrivacySettings, options?: RequestOptions): Promise<void>;
 
   /**
    * Get avatar frame

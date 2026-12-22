@@ -16,6 +16,7 @@ import { ProxyFetchDispatcher } from "./proxy-dispatcher.js";
 import SteamWebError, { type SteamWebErrorOptions } from "./SteamWebError.js";
 import type {
   AjaxResponse,
+  AvatarImage,
   AvatarUploadResponse,
   FarmableGame,
   FetchDispatcher,
@@ -23,6 +24,7 @@ import type {
   InventoryResponse,
   Item,
   Options,
+  PrivacySettings,
   ProfilePrivacy,
   RequestOptions,
   Session,
@@ -30,6 +32,7 @@ import type {
 
 export type {
   AjaxResponse,
+  AvatarImage,
   AvatarUploadResponse,
   FarmableGame,
   FetchDispatcher,
@@ -42,6 +45,7 @@ export type {
   Notifications,
   Options,
   Payload,
+  PrivacySettings,
   ProfilePrivacy,
   ProxyConfiguration,
   RequestOptions,
@@ -65,6 +69,40 @@ const PRIVACY_LEVELS: Record<ProfilePrivacy, number> = {
   friendsOnly: 2,
   private: 1,
 };
+
+const COMMENT_PERMISSION_LEVELS: Record<ProfilePrivacy, string> = {
+  friendsOnly: "0",
+  public: "1",
+  private: "2",
+};
+
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+
+function detectAvatarImageMeta(
+  image: Uint8Array,
+): { contentType: "image/jpeg" | "image/png"; filename: "avatar.jpg" | "avatar.png" } | null {
+  if (image.byteLength >= 3 && image[0] === 0xff && image[1] === 0xd8 && image[2] === 0xff) {
+    return { contentType: "image/jpeg", filename: "avatar.jpg" };
+  }
+  if (image.byteLength >= PNG_MAGIC.length && PNG_MAGIC.every((byte, idx) => image[idx] === byte)) {
+    return { contentType: "image/png", filename: "avatar.png" };
+  }
+  return null;
+}
+
+function toPrivacyLevel(value: unknown, field: string): number {
+  if (typeof value !== "string" || !Object.hasOwn(PRIVACY_LEVELS, value)) {
+    throw new SteamWebError(`Invalid privacy setting for ${field}.`);
+  }
+  return PRIVACY_LEVELS[value as ProfilePrivacy];
+}
+
+function toCommentPermissionLevel(value: unknown): string {
+  if (typeof value !== "string" || !Object.hasOwn(COMMENT_PERMISSION_LEVELS, value)) {
+    throw new SteamWebError("Invalid privacy setting for commentPermission.");
+  }
+  return COMMENT_PERMISSION_LEVELS[value as ProfilePrivacy];
+}
 
 interface InternalRequestInit extends RequestInit {
   includeAuth?: boolean;
@@ -369,52 +407,27 @@ export default class SteamWeb {
   }
 
   /**
-   * Change account profile avatar
+   * Change account profile avatar from raw JPEG or PNG image bytes (max 1024 kB).
    */
-  async changeAvatar(avatarURL: string, options?: RequestOptions): Promise<string> {
+  async changeAvatar(image: AvatarImage, options?: RequestOptions): Promise<string> {
     this.requireAuthenticated();
 
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(avatarURL);
-    } catch (error) {
-      throw new SteamWebError("Invalid avatar URL.", { cause: error });
+    if (!(image instanceof Uint8Array)) {
+      throw new SteamWebError("Avatar image must be a Buffer or Uint8Array.");
+    }
+    if (image.byteLength === 0) {
+      throw new SteamWebError("Avatar image cannot be empty.");
+    }
+    if (image.byteLength > MAX_AVATAR_BYTES) {
+      throw new SteamWebError("Image size should not be larger than 1024 kB.");
     }
 
-    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-      throw new SteamWebError("Avatar URL must use HTTP or HTTPS.");
-    }
-
-    // Download image directly in a single GET without forwarding Steam credentials.
-    // Headers and streamed bytes are validated incrementally to avoid buffering >1 MB.
-    const imageRes = await this.request(parsedUrl.toString(), {
-      method: "GET",
-      includeAuth: false,
-      signal: options?.signal,
-    });
-
-    if (!imageRes.ok) {
-      this.discardBody(imageRes);
-      throw new SteamWebError(`Failed to fetch avatar image (HTTP ${imageRes.status}).`);
-    }
-
-    const contentType = imageRes.headers.get("content-type")?.toLowerCase() ?? "";
-    const imageMeta = this.getImageTypeMeta(contentType);
+    const imageMeta = detectAvatarImageMeta(image);
     if (!imageMeta) {
-      this.discardBody(imageRes);
-      throw new SteamWebError("URL does not contain a JPEG or PNG image.");
+      throw new SteamWebError("Avatar image must be a valid JPEG or PNG.");
     }
 
-    const contentLength = imageRes.headers.get("content-length");
-    if (contentLength) {
-      const byteLength = Number.parseInt(contentLength, 10);
-      if (Number.isFinite(byteLength) && byteLength > MAX_AVATAR_BYTES) {
-        this.discardBody(imageRes);
-        throw new SteamWebError("Image size should not be larger than 1024 kB.");
-      }
-    }
-
-    const blob = await this.readBoundedImageBlob(imageRes, contentType);
+    const blob = new Blob([Uint8Array.from(image)], { type: imageMeta.contentType });
 
     const form = new FormData();
     form.append("name", "avatar");
@@ -465,26 +478,28 @@ export default class SteamWeb {
   }
 
   /**
-   * Change account's privacy settings
+   * Change account's privacy settings without overriding unspecified comment permissions.
    */
-  async changePrivacy(privacy: ProfilePrivacy, options?: RequestOptions): Promise<void> {
+  async changePrivacy(settings: PrivacySettings, options?: RequestOptions): Promise<void> {
     this.requireAuthenticated();
 
-    const url = `${STEAM_COMMUNITY_ORIGIN}/profiles/${this.steamid}/ajaxsetprivacy/`;
-    const settings = {
-      PrivacyProfile: PRIVACY_LEVELS[privacy],
-      PrivacyInventory: 3,
-      PrivacyInventoryGifts: 3,
-      PrivacyOwnedGames: 3,
-      PrivacyPlaytime: 3,
-      PrivacyFriendsList: 3,
+    const payload = {
+      PrivacyProfile: toPrivacyLevel(settings.profile, "profile"),
+      PrivacyInventory: toPrivacyLevel(settings.inventory, "inventory"),
+      PrivacyInventoryGifts: toPrivacyLevel(settings.gifts, "gifts"),
+      PrivacyOwnedGames: toPrivacyLevel(settings.ownedGames, "ownedGames"),
+      PrivacyPlaytime: toPrivacyLevel(settings.playtime, "playtime"),
+      PrivacyFriendsList: toPrivacyLevel(settings.friendsList, "friendsList"),
     };
 
     const form = new FormData();
     form.append("sessionid", this.sessionid);
-    form.append("Privacy", JSON.stringify(settings));
-    form.append("eCommentPermission", "1");
+    form.append("Privacy", JSON.stringify(payload));
+    if (settings.commentPermission !== undefined) {
+      form.append("eCommentPermission", toCommentPermissionLevel(settings.commentPermission));
+    }
 
+    const url = `${STEAM_COMMUNITY_ORIGIN}/profiles/${this.steamid}/ajaxsetprivacy/`;
     const res = await this.request(url, {
       method: "POST",
       body: form,
@@ -623,33 +638,6 @@ export default class SteamWeb {
     this.cookieHeader = serializeCookieMap(this.cookies);
   }
 
-  private async readBoundedImageBlob(res: Response, contentType: string): Promise<Blob> {
-    if (!res.body) {
-      const blob = await res.blob();
-      if (blob.size > MAX_AVATAR_BYTES) {
-        throw new SteamWebError("Image size should not be larger than 1024 kB.");
-      }
-      return blob;
-    }
-
-    const reader = res.body.getReader();
-    const chunks: Uint8Array<ArrayBuffer>[] = [];
-    let totalBytes = 0;
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      totalBytes += value.byteLength;
-      if (totalBytes > MAX_AVATAR_BYTES) {
-        await reader.cancel();
-        throw new SteamWebError("Image size should not be larger than 1024 kB.");
-      }
-      chunks.push(value as Uint8Array<ArrayBuffer>);
-    }
-
-    return new Blob(chunks, { type: contentType });
-  }
-
   private clearCookies(): void {
     this.cookies.clear();
     this.cookieHeader = "";
@@ -684,16 +672,6 @@ export default class SteamWeb {
 
   private discardBody(res: Response): void {
     void res.body?.cancel().catch(() => {});
-  }
-
-  private getImageTypeMeta(contentType: string): { filename: string } | null {
-    if (contentType.includes("image/jpeg")) {
-      return { filename: "avatar.jpg" };
-    }
-    if (contentType.includes("image/png")) {
-      return { filename: "avatar.png" };
-    }
-    return null;
   }
 
   private assertAjaxSuccess(text: string): void {

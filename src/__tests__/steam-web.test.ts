@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { decodeHtmlEntities, getAttr, hasClass, scanHtml } from "../html.js";
-import SteamWeb, { ERRORS, type Session, SteamWebError } from "../index.js";
+import SteamWeb, { ERRORS, type PrivacySettings, type Session, SteamWebError } from "../index.js";
 
 function createFakeJwt(payload: Record<string, unknown>): string {
   const header = Buffer.from(JSON.stringify({ typ: "JWT", alg: "EdDSA" })).toString("base64url");
@@ -14,8 +14,16 @@ const sampleSession: Session = {
   cookies: "sessionid=abcdef1234567890abcdef12; steamLoginSecure=token",
 };
 
-const avatarUrl =
-  "https://avatars.akamai.steamstatic.com/fef49e7fa7e1997310d705b2a6158ff8dc1cdfeb_full.jpg";
+const sampleJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+const samplePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+const samplePrivacy: PrivacySettings = {
+  profile: "private",
+  inventory: "friendsOnly",
+  gifts: "private",
+  ownedGames: "friendsOnly",
+  playtime: "private",
+  friendsList: "public",
+};
 
 async function createAuthenticatedInstance(): Promise<SteamWeb> {
   const s = new SteamWeb();
@@ -621,82 +629,33 @@ describe("SteamWeb unit tests", () => {
   });
 
   describe("changeAvatar", () => {
-    it("rejects non-HTTP(S) URLs before calling fetch", async () => {
+    it("rejects empty, non-buffer, oversized, and non-JPEG/PNG bytes before calling fetch", async () => {
       const s = await createAuthenticatedInstance();
       const fetchSpy = vi.spyOn(globalThis, "fetch");
 
-      await expect(s.changeAvatar("file:///etc/passwd")).rejects.toMatchObject({
+      await expect(s.changeAvatar("not-a-buffer" as unknown as Uint8Array)).rejects.toMatchObject({
         name: "steam-web",
-        message: "Avatar URL must use HTTP or HTTPS.",
+        message: "Avatar image must be a Buffer or Uint8Array.",
       });
-      await expect(s.changeAvatar("not-a-url")).rejects.toMatchObject({
+      await expect(s.changeAvatar(new Uint8Array(0))).rejects.toMatchObject({
         name: "steam-web",
-        message: "Invalid avatar URL.",
+        message: "Avatar image cannot be empty.",
+      });
+      await expect(s.changeAvatar(new Uint8Array(1024 * 1024 + 1))).rejects.toMatchObject({
+        name: "steam-web",
+        message: "Image size should not be larger than 1024 kB.",
+      });
+      await expect(s.changeAvatar(Buffer.from("GIF89a..."))).rejects.toMatchObject({
+        name: "steam-web",
+        message: "Avatar image must be a valid JPEG or PNG.",
       });
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
-    it("does not forward Steam cookies to avatarURL and validates actual blob size in a single GET", async () => {
-      const s = await createAuthenticatedInstance();
-      const oversized = new Uint8Array(1024 * 1024 + 1);
-      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-        new Response(oversized, {
-          status: 200,
-          headers: { "content-type": "image/png" },
-        }),
-      );
-
-      await expect(s.changeAvatar("https://example.com/big.png")).rejects.toMatchObject({
-        name: "steam-web",
-        message: "Image size should not be larger than 1024 kB.",
-      });
-
-      expect(fetchSpy).toHaveBeenCalledTimes(1);
-      const getInit = fetchSpy.mock.calls[0]?.[1];
-      expect(getInit?.method).toBe("GET");
-      expect((getInit?.headers as Headers | undefined)?.get("Cookie")).toBeNull();
-    });
-
-    it("aborts a chunked avatar stream exceeding 1024 kB before reading the full body", async () => {
-      const s = await createAuthenticatedInstance();
-      let pulls = 0;
-      let cancelled = false;
-
-      const stream = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          pulls += 1;
-          controller.enqueue(new Uint8Array(300 * 1024));
-        },
-        cancel() {
-          cancelled = true;
-        },
-      });
-
-      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-        new Response(stream, {
-          status: 200,
-          headers: { "content-type": "image/png" },
-        }),
-      );
-
-      await expect(s.changeAvatar("https://example.com/stream.png")).rejects.toMatchObject({
-        name: "steam-web",
-        message: "Image size should not be larger than 1024 kB.",
-      });
-      expect(cancelled).toBe(true);
-      expect(pulls).toBeLessThanOrEqual(5);
-    });
-
-    it("downloads and uploads a valid avatar in 2 requests (GET + POST)", async () => {
+    it("uploads valid JPEG and PNG buffers directly in a single POST", async () => {
       const s = await createAuthenticatedInstance();
       const fetchSpy = vi
         .spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(
-          new Response(new Uint8Array([1, 2, 3]), {
-            status: 200,
-            headers: { "content-type": "image/jpeg", "content-length": "3" },
-          }),
-        )
         .mockResolvedValueOnce(
           new Response(
             JSON.stringify({
@@ -711,23 +670,103 @@ describe("SteamWeb unit tests", () => {
             }),
             { status: 200 },
           ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              images: {
+                "0": "https://cdn.example/0.png",
+                full: "https://cdn.example/full.png",
+                medium: "https://cdn.example/med.png",
+              },
+              success: true,
+              hash: "def",
+              message: "",
+            }),
+            { status: 200 },
+          ),
         );
 
-      const result = await s.changeAvatar(avatarUrl);
-      expect(result).toBe("https://cdn.example/full.jpg");
+      const jpegResult = await s.changeAvatar(sampleJpeg);
+      expect(jpegResult).toBe("https://cdn.example/full.jpg");
+
+      const pngResult = await s.changeAvatar(samplePng);
+      expect(pngResult).toBe("https://cdn.example/full.png");
+
       expect(fetchSpy).toHaveBeenCalledTimes(2);
 
-      const uploadInit = fetchSpy.mock.calls[1]?.[1];
-      expect(uploadInit?.method).toBe("POST");
-      expect(uploadInit?.body).toBeInstanceOf(FormData);
-      const form = uploadInit?.body as FormData;
-      expect(form.get("filename")).toBe("avatar.jpg");
-      expect(form.get("doSub")).toBe("1");
-      expect(form.get("json")).toBe("1");
+      const jpegForm = fetchSpy.mock.calls[0]?.[1]?.body as FormData;
+      expect(jpegForm.get("filename")).toBe("avatar.jpg");
+      expect((jpegForm.get("avatar") as Blob).type).toBe("image/jpeg");
+      expect(jpegForm.get("doSub")).toBe("1");
+      expect(jpegForm.get("json")).toBe("1");
+      expect(jpegForm.get("sId")).toBe(sampleSession.steamid);
+      expect(jpegForm.get("sessionid")).toBe(sampleSession.sessionid);
+
+      const pngForm = fetchSpy.mock.calls[1]?.[1]?.body as FormData;
+      expect(pngForm.get("filename")).toBe("avatar.png");
+      expect((pngForm.get("avatar") as Blob).type).toBe("image/png");
+    });
+
+    it("throws NotLoggedIn when Steam rejects the upload response", async () => {
+      const s = await createAuthenticatedInstance();
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+        new Response(JSON.stringify({ success: false }), { status: 200 }),
+      );
+
+      await expect(s.changeAvatar(samplePng)).rejects.toMatchObject({
+        name: "steam-web",
+        message: ERRORS.NOT_LOGGEDIN,
+      });
     });
   });
 
   describe("clearAliases and changePrivacy", () => {
+    it("sends all privacy fields explicitly and handles optional commentPermission", async () => {
+      const s = await createAuthenticatedInstance();
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(new Response('{"success":true}', { status: 200 }))
+        .mockResolvedValueOnce(new Response('{"success":true}', { status: 200 }))
+        .mockResolvedValueOnce(new Response('{"success":true}', { status: 200 }));
+
+      await s.changePrivacy(samplePrivacy);
+      const firstForm = fetchSpy.mock.calls[0]?.[1]?.body as FormData;
+      expect(JSON.parse(String(firstForm.get("Privacy")))).toEqual({
+        PrivacyProfile: 1,
+        PrivacyInventory: 2,
+        PrivacyInventoryGifts: 1,
+        PrivacyOwnedGames: 2,
+        PrivacyPlaytime: 1,
+        PrivacyFriendsList: 3,
+      });
+      expect(firstForm.has("eCommentPermission")).toBe(false);
+
+      await s.changePrivacy({ ...samplePrivacy, commentPermission: "friendsOnly" });
+      const secondForm = fetchSpy.mock.calls[1]?.[1]?.body as FormData;
+      expect(secondForm.get("eCommentPermission")).toBe("0");
+
+      await s.changePrivacy({ ...samplePrivacy, commentPermission: "private" });
+      const thirdForm = fetchSpy.mock.calls[2]?.[1]?.body as FormData;
+      expect(thirdForm.get("eCommentPermission")).toBe("2");
+    });
+
+    it("rejects invalid privacy values before calling fetch", async () => {
+      const s = await createAuthenticatedInstance();
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+      await expect(
+        s.changePrivacy({ ...samplePrivacy, inventory: "invalid" as PrivacySettings["inventory"] }),
+      ).rejects.toThrow("Invalid privacy setting for inventory.");
+      await expect(
+        s.changePrivacy({
+          ...samplePrivacy,
+          commentPermission: "toString" as PrivacySettings["commentPermission"],
+        }),
+      ).rejects.toThrow("Invalid privacy setting for commentPermission.");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
     it("parses JSON responses safely and rejects invalid HTML responses with NotLoggedIn", async () => {
       const s = await createAuthenticatedInstance();
       vi.spyOn(globalThis, "fetch")
@@ -742,8 +781,10 @@ describe("SteamWeb unit tests", () => {
         message: ERRORS.NOT_LOGGEDIN,
       });
 
-      await expect(s.changePrivacy("private")).resolves.toBeUndefined();
-      await expect(s.changePrivacy("public")).rejects.toMatchObject({
+      await expect(s.changePrivacy(samplePrivacy)).resolves.toBeUndefined();
+      await expect(
+        s.changePrivacy({ ...samplePrivacy, profile: "public", commentPermission: "public" }),
+      ).rejects.toMatchObject({
         name: "steam-web",
         message: ERRORS.NOT_LOGGEDIN,
       });
@@ -845,7 +886,7 @@ describe("SteamWeb unit tests", () => {
         )
         .mockResolvedValueOnce(new Response('{"success":1}', { status: 200 }));
 
-      await expect(s.changePrivacy("private")).resolves.toBeUndefined();
+      await expect(s.changePrivacy(samplePrivacy)).resolves.toBeUndefined();
       expect(fetchSpy).toHaveBeenCalledTimes(2);
       const redirectedInit = fetchSpy.mock.calls[1]?.[1];
       expect(redirectedInit?.method).toBe("GET");
@@ -1102,11 +1143,6 @@ describe("SteamWeb unit tests", () => {
       const updatedHeaders = new Headers();
       updatedHeaders.append("set-cookie", "sessionid=newsession999; Path=/");
 
-      const extHeaders = new Headers({
-        "content-type": "image/png",
-        "set-cookie": "sessionid=evil999; Path=/",
-      });
-
       const fetchSpy = vi
         .spyOn(globalThis, "fetch")
         .mockResolvedValueOnce(
@@ -1116,9 +1152,6 @@ describe("SteamWeb unit tests", () => {
           }),
         )
         .mockResolvedValueOnce(
-          new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: extHeaders }),
-        )
-        .mockResolvedValueOnce(
           new Response(
             JSON.stringify({ success: true, images: { full: "https://cdn.example/a.png" } }),
             { status: 200 },
@@ -1126,9 +1159,9 @@ describe("SteamWeb unit tests", () => {
         );
 
       await s.getFarmableGames();
-      await s.changeAvatar(avatarUrl);
+      await s.changeAvatar(samplePng);
 
-      const uploadBody = fetchSpy.mock.calls[2]?.[1]?.body as FormData;
+      const uploadBody = fetchSpy.mock.calls[1]?.[1]?.body as FormData;
       expect(uploadBody.get("sessionid")).toBe("newsession999");
     });
 
@@ -1153,6 +1186,90 @@ describe("SteamWeb unit tests", () => {
       const secondHeaders = fetchSpy.mock.calls[1]?.[1]?.headers as Headers | undefined;
       expect(secondHeaders?.has("Cookie")).toBe(false);
       expect(s.hasValidSession()).toBe(false);
+    });
+
+    it("covers HTTP 500 errors, invalid/too-many redirects, cross-origin header stripping, and constructor validation", async () => {
+      expect(() => new SteamWeb({ pageDelayMs: -1 })).toThrow(
+        "pageDelayMs must be a non-negative finite number.",
+      );
+      expect(() => new SteamWeb({ pageDelayMs: Number.NaN })).toThrow(
+        "pageDelayMs must be a non-negative finite number.",
+      );
+
+      const s = await createAuthenticatedInstance();
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(new Response("server error", { status: 500 }))
+        .mockResolvedValueOnce(
+          new Response(null, { status: 302, headers: { location: "http://[::invalid" } }),
+        )
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 302,
+            headers: { location: "https://other.example/dest" },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response('<a class="global_action_link">Profile</a>', { status: 200 }),
+        )
+        .mockResolvedValue(
+          new Response(null, {
+            status: 302,
+            headers: { location: "https://steamcommunity.com/profiles/76561197960410044/loop" },
+          }),
+        );
+
+      await expect(s.getFarmableGames()).rejects.toMatchObject({
+        name: "steam-web",
+        message: "Request failed with HTTP status 500.",
+        statusCode: 500,
+      });
+
+      await expect(s.getFarmableGames()).rejects.toMatchObject({
+        name: "steam-web",
+        message: "Steam returned an invalid redirect URL.",
+      });
+
+      await expect(s.getFarmableGames()).resolves.toEqual([]);
+      const crossOriginHeaders = fetchSpy.mock.calls[3]?.[1]?.headers as Headers | undefined;
+      expect(crossOriginHeaders?.has("Cookie")).toBe(false);
+      expect(crossOriginHeaders?.has("Origin")).toBe(false);
+      expect(crossOriginHeaders?.has("Referer")).toBe(false);
+
+      await expect(s.getFarmableGames()).rejects.toMatchObject({
+        name: "steam-web",
+        message: "Too many redirects from Steam.",
+      });
+    });
+
+    it("handles sliced Uint8Array avatar views and preserves prior session on failed setSession", async () => {
+      const s = await createAuthenticatedInstance();
+      const backing = Buffer.concat([Buffer.from("prefix"), sampleJpeg, Buffer.from("suffix")]);
+      const sliced = new Uint8Array(backing.buffer, backing.byteOffset + 6, sampleJpeg.byteLength);
+
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            success: true,
+            images: { full: "https://cdn.example/sliced.jpg" },
+          }),
+          { status: 200 },
+        ),
+      );
+
+      await expect(s.changeAvatar(sliced)).resolves.toBe("https://cdn.example/sliced.jpg");
+      const form = fetchSpy.mock.calls[0]?.[1]?.body as FormData;
+      const uploaded = form.get("avatar") as Blob;
+      expect(uploaded.type).toBe("image/jpeg");
+      expect(uploaded.size).toBe(sampleJpeg.byteLength);
+
+      await expect(
+        s.setSession({ steamid: "bad", sessionid: "bad", cookies: "steamLoginSecure=bad" }),
+      ).rejects.toMatchObject({
+        name: "steam-web",
+        message: ERRORS.NOT_LOGGEDIN,
+      });
+      expect(s.hasValidSession()).toBe(true);
     });
   });
 });
