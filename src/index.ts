@@ -10,9 +10,10 @@ import {
   parseGameCardPage,
   parseInventoryItems,
   parseJsonSafely,
+  parseRetryAfterSeconds,
 } from "./parsers.js";
 import { ProxyFetchDispatcher } from "./proxy-dispatcher.js";
-import SteamWebError from "./SteamWebError.js";
+import SteamWebError, { type SteamWebErrorOptions } from "./SteamWebError.js";
 import type {
   AjaxResponse,
   AvatarUploadResponse,
@@ -46,13 +47,14 @@ export type {
   RequestOptions,
   Session,
 } from "./types.js";
-export { ERRORS, ProxyFetchDispatcher, SteamWebError };
+export { ERRORS, ProxyFetchDispatcher, SteamWebError, type SteamWebErrorOptions };
 
 const STEAM_COMMUNITY_ORIGIN = "https://steamcommunity.com";
 const STEAM_LOGIN_ORIGIN = "https://login.steampowered.com";
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_PAGE_DELAY_MS = 500;
 const MAX_REDIRECTS = 5;
 const MAX_AVATAR_BYTES = 1024 * 1024;
 const INVENTORY_APP_ID = "753";
@@ -70,20 +72,98 @@ interface InternalRequestInit extends RequestInit {
   detectLoginRedirect?: boolean;
 }
 
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function parseCookieHeaderMap(cookieHeader: string): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!cookieHeader) {
+    return map;
+  }
+
+  for (const part of cookieHeader.split(";")) {
+    const eqIndex = part.indexOf("=");
+    if (eqIndex === -1) continue;
+    const name = part.slice(0, eqIndex).trim();
+    if (!name) continue;
+    map.set(name, part.slice(eqIndex + 1));
+  }
+
+  return map;
+}
+
+function applySetCookiesToMap(target: Map<string, string>, setCookies: string[]): boolean {
+  let changed = false;
+
+  for (const header of setCookies) {
+    const semiIndex = header.indexOf(";");
+    const pair = semiIndex === -1 ? header : header.slice(0, semiIndex);
+    const eqIndex = pair.indexOf("=");
+    if (eqIndex === -1) continue;
+
+    const name = pair.slice(0, eqIndex).trim();
+    const value = pair.slice(eqIndex + 1);
+    if (!name) continue;
+
+    const tail = semiIndex === -1 ? "" : header.slice(semiIndex + 1).toLowerCase();
+    if (value === "deleted" || tail.includes("max-age=0") || tail.includes("max-age=-")) {
+      if (target.delete(name)) changed = true;
+    } else {
+      target.set(name, value);
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
+function serializeCookieMap(cookies: Map<string, string>): string {
+  let out = "";
+  for (const [name, value] of cookies) {
+    out = out ? `${out}; ${name}=${value}` : `${name}=${value}`;
+  }
+  return out;
+}
+
 export default class SteamWeb {
   private steamid = "";
   private sessionid = randomBytes(12).toString("hex");
   private readonly cookies = new Map<string, string>();
   private cookieHeader = "";
+  private authLock: Promise<void> = Promise.resolve();
   private readonly dispatcher?: FetchDispatcher;
   private readonly ownedDispatcher?: ProxyFetchDispatcher;
   private readonly timeoutMs: number;
+  private readonly pageDelayMs: number;
 
   constructor(private readonly options?: Options) {
     if (this.options?.proxy && this.options?.dispatcher) {
       throw new SteamWebError("Cannot specify both proxy and dispatcher options.");
     }
+    const pageDelayMs = this.options?.pageDelayMs ?? DEFAULT_PAGE_DELAY_MS;
+    if (!Number.isFinite(pageDelayMs) || pageDelayMs < 0) {
+      throw new SteamWebError("pageDelayMs must be a non-negative finite number.");
+    }
     this.timeoutMs = this.options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.pageDelayMs = pageDelayMs;
     if (this.options?.proxy) {
       this.ownedDispatcher = new ProxyFetchDispatcher(this.options.proxy, this.timeoutMs);
       this.dispatcher = this.ownedDispatcher as unknown as FetchDispatcher;
@@ -109,12 +189,7 @@ export default class SteamWeb {
    */
   hasValidSession(): boolean {
     try {
-      assertValidSteamId(this.steamid);
-      const steamLoginSecure = this.cookies.get("steamLoginSecure");
-      if (!steamLoginSecure) {
-        return false;
-      }
-      assertCookieNotExpired(steamLoginSecure);
+      this.requireAuthenticated();
       return true;
     } catch {
       return false;
@@ -124,31 +199,26 @@ export default class SteamWeb {
   /**
    * Re-use a previous session offline (no network request).
    * Validates `steamid`, presence of `steamLoginSecure`, and embedded JWT expiry if present.
+   * Leaves prior session state untouched if validation fails.
    */
   async setSession(session: Session): Promise<void> {
-    assertValidSteamId(session.steamid);
-    this.steamid = session.steamid;
-    this.sessionid = session.sessionid;
-    this.loadCookieHeader(session.cookies);
+    return this.runAuthLocked(async () => {
+      assertValidSteamId(session.steamid);
+      const nextCookies = parseCookieHeaderMap(session.cookies);
 
-    if (session.sessionid && !this.cookies.has("sessionid")) {
-      this.setCookie("sessionid", session.sessionid);
-    }
+      if (session.sessionid && !nextCookies.has("sessionid")) {
+        nextCookies.set("sessionid", session.sessionid);
+      }
 
-    const steamLoginSecure = this.cookies.get("steamLoginSecure");
-    if (!steamLoginSecure) {
-      this.clearCookies();
-      this.steamid = "";
-      throw new SteamWebError(ERRORS.NOT_LOGGEDIN);
-    }
+      const steamLoginSecure = nextCookies.get("steamLoginSecure");
+      if (!steamLoginSecure) {
+        throw new SteamWebError(ERRORS.NOT_LOGGEDIN);
+      }
 
-    try {
       assertCookieNotExpired(steamLoginSecure);
-    } catch (error) {
-      this.clearCookies();
-      this.steamid = "";
-      throw error;
-    }
+
+      this.commitSession(session.steamid, session.sessionid, nextCookies);
+    });
   }
 
   /**
@@ -156,44 +226,48 @@ export default class SteamWeb {
    * token: access_token or refresh_token
    */
   async login(token: string, options?: RequestOptions): Promise<Session> {
-    const { payload, tokenType } = decodeSteamJwt(token);
-    this.steamid = payload.sub;
-    this.sessionid = randomBytes(12).toString("hex");
-    this.clearCookies();
+    return this.runAuthLocked(async () => {
+      const { payload, tokenType } = decodeSteamJwt(token);
+      const nextSteamId = payload.sub;
+      const nextSessionId = randomBytes(12).toString("hex");
+      const nextCookies =
+        tokenType === "access"
+          ? this.buildAccessTokenCookies(nextSteamId, nextSessionId, token)
+          : await this.fetchRefreshTokenCookies(nextSteamId, nextSessionId, token, options?.signal);
 
-    if (tokenType === "access") {
-      await this.loginWithAccessToken(token);
-    } else {
-      await this.loginWithRefreshToken(token, options?.signal);
-    }
+      const finalSessionId = nextCookies.get("sessionid") ?? nextSessionId;
+      this.commitSession(nextSteamId, finalSessionId, nextCookies);
 
-    return {
-      cookies: this.cookieHeader,
-      sessionid: this.sessionid,
-      steamid: this.steamid,
-    };
+      return {
+        cookies: this.cookieHeader,
+        sessionid: this.sessionid,
+        steamid: this.steamid,
+      };
+    });
   }
 
   /**
    * Logout and destroy cookies
    */
   async logout(options?: RequestOptions): Promise<void> {
-    const params = new URLSearchParams({ sessionid: this.sessionid });
+    return this.runAuthLocked(async () => {
+      const params = new URLSearchParams({ sessionid: this.sessionid });
 
-    try {
-      const res = await this.request(`${STEAM_COMMUNITY_ORIGIN}/login/logout/`, {
-        method: "POST",
-        body: params,
-        redirect: "manual",
-        referer: `${STEAM_COMMUNITY_ORIGIN}/`,
-        signal: options?.signal,
-      });
-      this.discardBody(res);
-    } finally {
-      this.clearCookies();
-      this.steamid = "";
-      this.sessionid = randomBytes(12).toString("hex");
-    }
+      try {
+        const res = await this.request(`${STEAM_COMMUNITY_ORIGIN}/login/logout/`, {
+          method: "POST",
+          body: params,
+          redirect: "manual",
+          referer: `${STEAM_COMMUNITY_ORIGIN}/`,
+          signal: options?.signal,
+        });
+        this.discardBody(res);
+      } finally {
+        this.clearCookies();
+        this.steamid = "";
+        this.sessionid = randomBytes(12).toString("hex");
+      }
+    });
   }
 
   /**
@@ -225,6 +299,9 @@ export default class SteamWeb {
       }
 
       page += 1;
+      if (page <= totalPages && this.pageDelayMs > 0) {
+        await sleep(this.pageDelayMs, options?.signal);
+      }
     }
 
     return games;
@@ -421,18 +498,28 @@ export default class SteamWeb {
   }
 
   /**
-   * Login to Steam with refresh_token via /jwt/finalizelogin and transfer_info
+   * Exchanges a refresh_token via /jwt/finalizelogin and transfer_info without mutating
+   * instance auth state until the new session cookies are fully validated.
    */
-  private async loginWithRefreshToken(refreshToken: string, signal?: AbortSignal): Promise<void> {
+  private async fetchRefreshTokenCookies(
+    nextSteamId: string,
+    nextSessionId: string,
+    refreshToken: string,
+    signal?: AbortSignal,
+  ): Promise<Map<string, string>> {
     let form = new FormData();
     form.append("nonce", refreshToken);
-    form.append("sessionid", this.sessionid);
+    form.append("sessionid", nextSessionId);
     form.append("redir", `${STEAM_COMMUNITY_ORIGIN}/login/home/?goto=`);
 
     const finalizeRes = await this.request(`${STEAM_LOGIN_ORIGIN}/jwt/finalizelogin`, {
       method: "POST",
       body: form,
-      referer: `${STEAM_COMMUNITY_ORIGIN}/`,
+      includeAuth: false,
+      headers: {
+        Origin: STEAM_COMMUNITY_ORIGIN,
+        Referer: `${STEAM_COMMUNITY_ORIGIN}/`,
+      },
       detectLoginRedirect: false,
       signal,
     });
@@ -463,12 +550,16 @@ export default class SteamWeb {
     form = new FormData();
     form.append("nonce", transfer.params.nonce);
     form.append("auth", transfer.params.auth);
-    form.append("steamID", this.steamid);
+    form.append("steamID", nextSteamId);
 
     const transferRes = await this.request(transfer.url, {
       method: "POST",
       body: form,
-      referer: `${STEAM_COMMUNITY_ORIGIN}/`,
+      includeAuth: false,
+      headers: {
+        Origin: STEAM_COMMUNITY_ORIGIN,
+        Referer: `${STEAM_COMMUNITY_ORIGIN}/`,
+      },
       detectLoginRedirect: false,
       signal,
     });
@@ -488,18 +579,48 @@ export default class SteamWeb {
       throw new SteamWebError("Steam did not return a steamLoginSecure cookie.");
     }
 
-    this.setCookie("sessionid", this.sessionid);
-    this.applySetCookies(setCookies);
+    const nextCookies = new Map<string, string>();
+    nextCookies.set("sessionid", nextSessionId);
+    applySetCookiesToMap(nextCookies, setCookies);
+    return nextCookies;
   }
 
   /**
-   * Login to Steam with access_token
+   * Builds session cookies for an access_token without mutating instance state.
    */
-  private async loginWithAccessToken(accessToken: string): Promise<void> {
-    const value = encodeURIComponent(`${this.steamid}||${accessToken}`);
-    this.cookies.set("sessionid", this.sessionid);
-    this.cookies.set("steamLoginSecure", value);
-    this.rebuildCookieHeader();
+  private buildAccessTokenCookies(
+    steamId: string,
+    sessionId: string,
+    accessToken: string,
+  ): Map<string, string> {
+    const value = encodeURIComponent(`${steamId}||${accessToken}`);
+    const nextCookies = new Map<string, string>();
+    nextCookies.set("sessionid", sessionId);
+    nextCookies.set("steamLoginSecure", value);
+    return nextCookies;
+  }
+
+  private runAuthLocked<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.authLock.then(work, work);
+    this.authLock = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private commitSession(
+    steamId: string,
+    sessionId: string,
+    nextCookies: Map<string, string>,
+  ): void {
+    this.steamid = steamId;
+    this.sessionid = sessionId;
+    this.cookies.clear();
+    for (const [name, value] of nextCookies) {
+      this.cookies.set(name, value);
+    }
+    this.cookieHeader = serializeCookieMap(this.cookies);
   }
 
   private async readBoundedImageBlob(res: Response, contentType: string): Promise<Blob> {
@@ -529,73 +650,36 @@ export default class SteamWeb {
     return new Blob(chunks, { type: contentType });
   }
 
-  private setCookie(name: string, value: string): void {
-    const trimmedName = name.trim();
-    if (!trimmedName) return;
-    this.cookies.set(trimmedName, value);
-    this.rebuildCookieHeader();
-  }
-
   private clearCookies(): void {
     this.cookies.clear();
     this.cookieHeader = "";
   }
 
-  private loadCookieHeader(cookieHeader: string): void {
-    this.cookies.clear();
-    if (!cookieHeader) {
-      this.cookieHeader = "";
-      return;
+  private applySetCookies(setCookies: string[]): boolean {
+    if (!applySetCookiesToMap(this.cookies, setCookies)) {
+      return false;
     }
-
-    for (const part of cookieHeader.split(";")) {
-      const eqIndex = part.indexOf("=");
-      if (eqIndex === -1) continue;
-      const name = part.slice(0, eqIndex).trim();
-      if (!name) continue;
-      this.cookies.set(name, part.slice(eqIndex + 1));
+    this.cookieHeader = serializeCookieMap(this.cookies);
+    const updatedSessionId = this.cookies.get("sessionid");
+    if (updatedSessionId) {
+      this.sessionid = updatedSessionId;
     }
-
-    this.rebuildCookieHeader();
+    return true;
   }
 
-  private applySetCookies(setCookies: string[]): void {
-    let changed = false;
-
-    for (const header of setCookies) {
-      const semiIndex = header.indexOf(";");
-      const pair = semiIndex === -1 ? header : header.slice(0, semiIndex);
-      const eqIndex = pair.indexOf("=");
-      if (eqIndex === -1) continue;
-
-      const name = pair.slice(0, eqIndex).trim();
-      const value = pair.slice(eqIndex + 1);
-      if (!name) continue;
-
-      const tail = semiIndex === -1 ? "" : header.slice(semiIndex + 1).toLowerCase();
-      if (value === "deleted" || tail.includes("max-age=0") || tail.includes("max-age=-")) {
-        if (this.cookies.delete(name)) changed = true;
-      } else {
-        this.cookies.set(name, value);
-        changed = true;
+  private applyResponseCookiesIfSteamCommunity(url: string, res: Response): boolean {
+    try {
+      if (new URL(url).hostname !== "steamcommunity.com") {
+        return false;
       }
+    } catch {
+      return false;
     }
-
-    if (changed) {
-      this.rebuildCookieHeader();
-      const updatedSessionId = this.cookies.get("sessionid");
-      if (updatedSessionId) {
-        this.sessionid = updatedSessionId;
-      }
+    const setCookies = res.headers.getSetCookie?.();
+    if (!setCookies || setCookies.length === 0) {
+      return false;
     }
-  }
-
-  private rebuildCookieHeader(): void {
-    let out = "";
-    for (const [name, value] of this.cookies) {
-      out = out ? `${out}; ${name}=${value}` : `${name}=${value}`;
-    }
-    this.cookieHeader = out;
+    return this.applySetCookies(setCookies);
   }
 
   private discardBody(res: Response): void {
@@ -621,6 +705,11 @@ export default class SteamWeb {
 
   private requireAuthenticated(): void {
     assertValidSteamId(this.steamid);
+    const steamLoginSecure = this.cookies.get("steamLoginSecure");
+    if (!steamLoginSecure) {
+      throw new SteamWebError(ERRORS.NOT_LOGGEDIN);
+    }
+    assertCookieNotExpired(steamLoginSecure);
   }
 
   private async request(url: string, init: InternalRequestInit = {}): Promise<Response> {
@@ -665,7 +754,11 @@ export default class SteamWeb {
       if (this.dispatcher) {
         fetchInit.dispatcher = this.dispatcher;
       }
-      return fetch(url, fetchInit);
+      const res = await fetch(url, fetchInit);
+      if (includeAuth) {
+        this.applyResponseCookiesIfSteamCommunity(url, res);
+      }
+      return res;
     }
 
     let currentUrl = url;
@@ -687,6 +780,9 @@ export default class SteamWeb {
       }
 
       const res = await fetch(currentUrl, fetchInit);
+      const cookiesUpdated = includeAuth
+        ? this.applyResponseCookiesIfSteamCommunity(currentUrl, res)
+        : false;
       if (
         res.status !== 301 &&
         res.status !== 302 &&
@@ -725,6 +821,8 @@ export default class SteamWeb {
         currentHeaders.delete("Cookie");
         currentHeaders.delete("Origin");
         currentHeaders.delete("Referer");
+      } else if (cookiesUpdated && this.cookieHeader) {
+        currentHeaders.set("Cookie", this.cookieHeader);
       }
 
       const upperMethod = currentMethod?.toUpperCase() ?? "GET";
@@ -746,16 +844,22 @@ export default class SteamWeb {
 
   private validateRes(res: Response): void {
     if (res.status === 429) {
+      const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get("retry-after"));
       this.discardBody(res);
-      throw new SteamWebError(ERRORS.RATE_LIMIT);
+      throw new SteamWebError(ERRORS.RATE_LIMIT, {
+        statusCode: 429,
+        ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+      });
     }
     if (res.status === 401) {
       this.discardBody(res);
-      throw new SteamWebError(ERRORS.NOT_LOGGEDIN);
+      throw new SteamWebError(ERRORS.NOT_LOGGEDIN, { statusCode: 401 });
     }
     if (!res.ok) {
       this.discardBody(res);
-      throw new SteamWebError(`Request failed with HTTP status ${res.status}.`);
+      throw new SteamWebError(`Request failed with HTTP status ${res.status}.`, {
+        statusCode: res.status,
+      });
     }
   }
 }

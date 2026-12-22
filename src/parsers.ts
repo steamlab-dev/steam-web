@@ -7,10 +7,50 @@ export const ERRORS = {
   NOT_LOGGEDIN: "NotLoggedIn",
   TOKEN_EXPIRED: "TokenExpired",
   INVALID_TOKEN: "InvalidToken",
+  STEAM_ERROR: "SteamCommunityError",
 } as const;
 
 const STEAM_ID64_REGEX = /^\d{17}$/;
 const MIN_TOKEN_REMAINING_SECONDS = 60;
+const ERROR_PAGE_PHRASES = [
+  "sorry!",
+  "an error was encountered",
+  "there was a problem",
+  "maintenance",
+  "try again later",
+];
+
+/**
+ * Parses an HTTP `Retry-After` header (either integer seconds or HTTP-date)
+ * into a positive integer number of seconds, or `undefined` if invalid/past.
+ */
+export function parseRetryAfterSeconds(header: string | null): number | undefined {
+  if (!header) {
+    return undefined;
+  }
+
+  const trimmed = header.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+  }
+
+  const targetMs = Date.parse(trimmed);
+  if (!Number.isFinite(targetMs)) {
+    return undefined;
+  }
+
+  const diffMs = targetMs - Date.now();
+  if (diffMs <= 0) {
+    return undefined;
+  }
+
+  return Math.max(1, Math.ceil(diffMs / 1000));
+}
 
 export function assertValidSteamId(steamid: string): void {
   if (!STEAM_ID64_REGEX.test(steamid)) {
@@ -193,9 +233,12 @@ interface BadgeRowFields {
 
 function createBadgeFieldTracker(html: string) {
   let loggedOut = false;
+  let steamErrorPage = html.trim().length === 0;
   let seenFirstActionLink = false;
   let firstActionLinkDepth = -1;
   let firstActionLinkText = "";
+  let messageDepth = -1;
+  let messageText = "";
 
   let seenProgress = false;
   let seenPlaytime = false;
@@ -213,6 +256,32 @@ function createBadgeFieldTracker(html: string) {
   let droppedCards = 0;
 
   return {
+    checkPageState(
+      attrsStart: number,
+      attrsEnd: number,
+      classStart: number,
+      classEnd: number,
+      depth: number,
+      isVoid: boolean,
+    ): void {
+      if (
+        classStart !== -1 &&
+        (hasClass(html, classStart, classEnd, "error_ctn") ||
+          hasClass(html, classStart, classEnd, "profile_fatalerror"))
+      ) {
+        steamErrorPage = true;
+      }
+
+      if (
+        messageDepth === -1 &&
+        !isVoid &&
+        getAttr(html, attrsStart, attrsEnd, "id") === "message"
+      ) {
+        messageDepth = depth;
+        messageText = "";
+      }
+    },
+
     checkActionLink(
       tag: string,
       attrsStart: number,
@@ -278,6 +347,7 @@ function createBadgeFieldTracker(html: string) {
 
     wantText: (): boolean =>
       firstActionLinkDepth !== -1 ||
+      messageDepth !== -1 ||
       progressDepth !== -1 ||
       playtimeDepth !== -1 ||
       (titleDepth !== -1 && excludeTitleDepth === -1) ||
@@ -285,6 +355,7 @@ function createBadgeFieldTracker(html: string) {
 
     onText(text: string): void {
       if (firstActionLinkDepth !== -1) firstActionLinkText += text;
+      if (messageDepth !== -1) messageText += text;
       if (progressDepth !== -1) progressText += text;
       if (playtimeDepth !== -1) playtimeText += text;
       if (titleDepth !== -1 && excludeTitleDepth === -1) titleText += text;
@@ -297,6 +368,13 @@ function createBadgeFieldTracker(html: string) {
         if (firstActionLinkText.toLowerCase().includes("login")) {
           loggedOut = true;
           return false;
+        }
+      }
+      if (depth === messageDepth) {
+        messageDepth = -1;
+        const lower = messageText.toLowerCase();
+        if (ERROR_PAGE_PHRASES.some((phrase) => lower.includes(phrase))) {
+          steamErrorPage = true;
         }
       }
       if (depth === excludeTitleDepth) excludeTitleDepth = -1;
@@ -338,6 +416,18 @@ function createBadgeFieldTracker(html: string) {
         (firstActionLinkDepth !== -1 && firstActionLinkText.toLowerCase().includes("login"))
       ) {
         throw new SteamWebError(ERRORS.NOT_LOGGEDIN);
+      }
+    },
+
+    assertValidSteamPage(): void {
+      if (messageDepth !== -1) {
+        const lower = messageText.toLowerCase();
+        if (ERROR_PAGE_PHRASES.some((phrase) => lower.includes(phrase))) {
+          steamErrorPage = true;
+        }
+      }
+      if (steamErrorPage) {
+        throw new SteamWebError(ERRORS.STEAM_ERROR);
       }
     },
   };
@@ -390,6 +480,7 @@ export function parseBadgesPage(
 
   scanHtml(html, {
     onOpen(tag, attrsStart, attrsEnd, classStart, classEnd, depth, isVoid) {
+      tracker.checkPageState(attrsStart, attrsEnd, classStart, classEnd, depth, isVoid);
       if (classStart === -1) return undefined;
 
       if (
@@ -452,6 +543,7 @@ export function parseBadgesPage(
   });
 
   tracker.assertLoggedIn();
+  tracker.assertValidSteamPage();
   return { games: out, totalPages, sawNonFarmableGameBadge };
 }
 
@@ -460,6 +552,7 @@ export function parseGameCardPage(html: string, appId: number): FarmableGame | n
 
   scanHtml(html, {
     onOpen(tag, attrsStart, attrsEnd, classStart, classEnd, depth, isVoid) {
+      tracker.checkPageState(attrsStart, attrsEnd, classStart, classEnd, depth, isVoid);
       if (classStart === -1) return undefined;
 
       if (
@@ -486,6 +579,7 @@ export function parseGameCardPage(html: string, appId: number): FarmableGame | n
   });
 
   tracker.assertLoggedIn();
+  tracker.assertValidSteamPage();
 
   const fields = tracker.snapshot();
   if (!fields.seenProgress || !fields.progressText.toLowerCase().includes("card")) {

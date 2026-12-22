@@ -434,7 +434,8 @@ describe("SteamWeb unit tests", () => {
 
   describe("getFarmableGames", () => {
     it("paginates badges HTML, includes 0-hour games, and skips non-game badges", async () => {
-      const s = await createAuthenticatedInstance();
+      const s = new SteamWeb({ pageDelayMs: 0 });
+      await s.setSession(sampleSession);
       const page1 = `
         <html>
           <body>
@@ -951,6 +952,184 @@ describe("SteamWeb unit tests", () => {
       s.close();
       expect(s.hasValidSession()).toBe(true);
       s[Symbol.dispose]();
+    });
+  });
+
+  describe("safeguards", () => {
+    it("leaves instance unauthenticated when login() fails and checks cookies/expiry in requireAuthenticated", async () => {
+      const refreshToken = createFakeJwt({
+        sub: sampleSession.steamid,
+        aud: ["web", "renew"],
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      });
+
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+        new Response(JSON.stringify({ success: false, error: 5 }), { status: 200 }),
+      );
+
+      const s = new SteamWeb();
+      await expect(s.login(refreshToken)).rejects.toThrow("Steam login failed with EResult 5.");
+      expect(s.hasValidSession()).toBe(false);
+      await expect(s.getFarmableGames()).rejects.toMatchObject({
+        name: "steam-web",
+        message: ERRORS.NOT_LOGGEDIN,
+      });
+    });
+
+    it("serializes concurrent login/setSession/logout calls cleanly", async () => {
+      const s = new SteamWeb();
+      const validJwt = createFakeJwt({
+        sub: sampleSession.steamid,
+        aud: ["web"],
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      });
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, { status: 302 }));
+
+      await Promise.all([s.login(validJwt), s.logout()]);
+      expect(s.hasValidSession()).toBe(false);
+    });
+
+    it("throws SteamCommunityError on HTTP 200 error/maintenance pages and empty bodies", async () => {
+      const s = await createAuthenticatedInstance();
+      vi.spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(
+          new Response('<div class="error_ctn"><h3>Sorry!</h3></div>', { status: 200 }),
+        )
+        .mockResolvedValueOnce(
+          new Response('<div class="profile_fatalerror">Error</div>', { status: 200 }),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            '<div id="message"><h2>An error was encountered while processing</h2></div>',
+            {
+              status: 200,
+            },
+          ),
+        )
+        .mockResolvedValueOnce(new Response("   ", { status: 200 }));
+
+      await expect(s.getFarmableGames()).rejects.toMatchObject({
+        name: "steam-web",
+        message: ERRORS.STEAM_ERROR,
+      });
+      await expect(s.getGameCardDrops(440)).rejects.toMatchObject({
+        name: "steam-web",
+        message: ERRORS.STEAM_ERROR,
+      });
+      await expect(s.getFarmableGames()).rejects.toMatchObject({
+        name: "steam-web",
+        message: ERRORS.STEAM_ERROR,
+      });
+      await expect(s.getFarmableGames()).rejects.toMatchObject({
+        name: "steam-web",
+        message: ERRORS.STEAM_ERROR,
+      });
+    });
+
+    it("parses Retry-After (seconds and HTTP-date) on HTTP 429 responses", async () => {
+      const s = await createAuthenticatedInstance();
+      const futureDate = new Date(Date.now() + 90_000).toUTCString();
+      vi.spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(new Response("", { status: 429, headers: { "retry-after": "120" } }))
+        .mockResolvedValueOnce(
+          new Response("", { status: 429, headers: { "retry-after": futureDate } }),
+        );
+
+      await expect(s.getFarmableGames()).rejects.toMatchObject({
+        message: ERRORS.RATE_LIMIT,
+        statusCode: 429,
+        retryAfterSeconds: 120,
+      });
+
+      let secondError: unknown;
+      try {
+        await s.getFarmableGames();
+      } catch (err) {
+        secondError = err;
+      }
+      expect(secondError).toBeInstanceOf(SteamWebError);
+      expect((secondError as SteamWebError).statusCode).toBe(429);
+      expect((secondError as SteamWebError).retryAfterSeconds).toBeGreaterThanOrEqual(89);
+      expect((secondError as SteamWebError).retryAfterSeconds).toBeLessThanOrEqual(91);
+    });
+
+    it("paces multi-page getFarmableGames requests by pageDelayMs", async () => {
+      vi.useFakeTimers();
+      try {
+        const s = new SteamWeb({ pageDelayMs: 250 });
+        await s.setSession(sampleSession);
+        const page1 = `
+          <html><body>
+            <a class="global_action_link">Profile</a>
+            <a class="pagelink" href="?p=2">2</a>
+            <div class="badge_row">
+              <a class="badge_row_overlay" href="https://steamcommunity.com/profiles/76561197960410044/gamecards/440/"></a>
+              <div class="badge_title">TF2</div>
+              <div class="progress_info_bold">1 card drop remaining</div>
+            </div>
+          </body></html>
+        `;
+        const page2 = `
+          <html><body>
+            <a class="global_action_link">Profile</a>
+            <div class="badge_row">
+              <a class="badge_row_overlay" href="https://steamcommunity.com/profiles/76561197960410044/gamecards/620/"></a>
+              <div class="badge_title">Portal 2</div>
+              <div class="progress_info_bold">1 card drop remaining</div>
+            </div>
+          </body></html>
+        `;
+        const fetchSpy = vi
+          .spyOn(globalThis, "fetch")
+          .mockResolvedValueOnce(new Response(page1, { status: 200 }))
+          .mockResolvedValueOnce(new Response(page2, { status: 200 }));
+
+        const promise = s.getFarmableGames();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(200);
+        const games = await promise;
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+        expect(games).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("applies Set-Cookie updates from subsequent steamcommunity.com responses only", async () => {
+      const s = await createAuthenticatedInstance();
+      const updatedHeaders = new Headers();
+      updatedHeaders.append("set-cookie", "sessionid=newsession999; Path=/");
+
+      const extHeaders = new Headers({
+        "content-type": "image/png",
+        "set-cookie": "sessionid=evil999; Path=/",
+      });
+
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(
+          new Response('<a class="global_action_link">Profile</a>', {
+            status: 200,
+            headers: updatedHeaders,
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: extHeaders }),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({ success: true, images: { full: "https://cdn.example/a.png" } }),
+            { status: 200 },
+          ),
+        );
+
+      await s.getFarmableGames();
+      await s.changeAvatar(avatarUrl);
+
+      const uploadBody = fetchSpy.mock.calls[2]?.[1]?.body as FormData;
+      expect(uploadBody.get("sessionid")).toBe("newsession999");
     });
   });
 });

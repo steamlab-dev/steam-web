@@ -16,6 +16,7 @@ export interface Options {
   proxy?: ProxyConfiguration;
   dispatcher?: FetchDispatcher;
   timeoutMs?: number;
+  pageDelayMs?: number;
 }
 
 export interface FetchOptions extends RequestInit {

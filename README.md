@@ -15,6 +15,7 @@ npm i @steamlab/steam-web
 - Login using refresh_token.
 - Re-use previous session.
 - Proxy support via Node.js native `fetch` `dispatcher`.
+- Built-in safeguards: atomic serialized `login()`/`setSession()`/`logout()`, `Retry-After` parsing on HTTP 429 (`SteamWebError.retryAfterSeconds`), HTTP 200 Steam error/maintenance page detection (`ERRORS.STEAM_ERROR`), badge pagination pacing (`pageDelayMs`, default `500` ms), and `Set-Cookie` tracking on `steamcommunity.com` responses.
 
 ## Usage
 
