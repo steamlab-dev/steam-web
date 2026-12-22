@@ -821,8 +821,12 @@ export default class SteamWeb {
         currentHeaders.delete("Cookie");
         currentHeaders.delete("Origin");
         currentHeaders.delete("Referer");
-      } else if (cookiesUpdated && this.cookieHeader) {
-        currentHeaders.set("Cookie", this.cookieHeader);
+      } else if (cookiesUpdated) {
+        if (this.cookieHeader) {
+          currentHeaders.set("Cookie", this.cookieHeader);
+        } else {
+          currentHeaders.delete("Cookie");
+        }
       }
 
       const upperMethod = currentMethod?.toUpperCase() ?? "GET";

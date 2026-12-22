@@ -1131,5 +1131,28 @@ describe("SteamWeb unit tests", () => {
       const uploadBody = fetchSpy.mock.calls[2]?.[1]?.body as FormData;
       expect(uploadBody.get("sessionid")).toBe("newsession999");
     });
+
+    it("removes Cookie header on same-origin redirect when Set-Cookie clears all cookies", async () => {
+      const s = await createAuthenticatedInstance();
+      const clearHeaders = new Headers({
+        location: "https://steamcommunity.com/profiles/76561197960410044/badges?l=english&p=1",
+      });
+      clearHeaders.append("set-cookie", "steamLoginSecure=deleted; Max-Age=0; Path=/");
+      clearHeaders.append("set-cookie", "sessionid=deleted; Max-Age=0; Path=/");
+
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(new Response(null, { status: 302, headers: clearHeaders }))
+        .mockResolvedValueOnce(
+          new Response('<a class="global_action_link">Profile</a>', { status: 200 }),
+        );
+
+      await s.getFarmableGames();
+
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const secondHeaders = fetchSpy.mock.calls[1]?.[1]?.headers as Headers | undefined;
+      expect(secondHeaders?.has("Cookie")).toBe(false);
+      expect(s.hasValidSession()).toBe(false);
+    });
   });
 });
