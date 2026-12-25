@@ -7,29 +7,16 @@ import type { ProxyConfiguration } from "./types.js";
 
 const DEFAULT_KEEP_ALIVE_MS = 15_000;
 const DEFAULT_MAX_SOCKETS = 2;
+const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_CONNECT_HEADER_BYTES = 16 * 1024;
+const MAX_TLS_SESSIONS = 16;
 const VALID_PROTOCOLS = new Set(["http", "https", "socks5"]);
 const UNSAFE_HOST_CHARS = /[\s\p{Cc}]/u;
 
-interface DispatchOptions {
-  origin: string | URL;
-  path: string;
-  method?: string;
-  headers?: unknown;
-  body?: unknown;
-}
-
-interface DispatchHandler {
-  onConnect?: (abort: (err?: Error) => void) => void;
-  onHeaders?: (
-    statusCode: number,
-    headers: Buffer[],
-    resume: () => void,
-    statusText: string,
-  ) => boolean | undefined;
-  onData?: (chunk: Buffer) => boolean | undefined;
-  onComplete?: (trailers: Buffer[]) => void;
-  onError?: (err: Error) => void;
+export interface ProxyAgentPair {
+  readonly httpAgent: http.Agent;
+  readonly httpsAgent: https.Agent;
+  close(): void;
 }
 
 export function validateProxyConfiguration(proxy: ProxyConfiguration): void {
@@ -58,15 +45,18 @@ export function validateProxyConfiguration(proxy: ProxyConfiguration): void {
     if (typeof proxy.username !== "string" || typeof proxy.password !== "string") {
       throw new SteamWebError("Proxy credentials must be strings.");
     }
-    if (proxy.protocol === "socks5") {
-      if (
-        Buffer.byteLength(proxy.username, "utf8") > 255 ||
-        Buffer.byteLength(proxy.password, "utf8") > 255
-      ) {
-        throw new SteamWebError("SOCKS5 credentials must be at most 255 UTF-8 bytes.");
-      }
+    if (
+      proxy.protocol === "socks5" &&
+      (Buffer.byteLength(proxy.username, "utf8") > 255 ||
+        Buffer.byteLength(proxy.password, "utf8") > 255)
+    ) {
+      throw new SteamWebError("SOCKS5 credentials must be at most 255 UTF-8 bytes.");
     }
   }
+}
+
+function toAbortError(signal: AbortSignal | undefined, label: string): Error {
+  return signal?.reason instanceof Error ? signal.reason : new Error(`${label} aborted.`);
 }
 
 function readUntil(
@@ -79,7 +69,7 @@ function readUntil(
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(signal.reason instanceof Error ? signal.reason : new Error(`${label} aborted.`));
+      reject(toAbortError(signal, label));
       return;
     }
 
@@ -105,11 +95,14 @@ function readUntil(
     const succeed = (needed: number): void => {
       if (settled) return;
       settled = true;
-      cleanup();
       const head = buffered.subarray(0, needed);
       const rest = buffered.subarray(needed);
       if (rest.length > 0) {
+        socket.pause();
+        cleanup();
         socket.unshift(rest);
+      } else {
+        cleanup();
       }
       resolve(head);
     };
@@ -130,8 +123,8 @@ function readUntil(
     const onClose = (): void => fail(new SteamWebError(`${label} socket closed unexpectedly.`));
     const onTimeout = (): void => fail(new SteamWebError(`${label} timed out.`));
     const onAbort = (): void => {
-      const err = signal?.reason instanceof Error ? signal.reason : new Error(`${label} aborted.`);
-      socket.destroy(err);
+      const err = toAbortError(signal, label);
+      socket.destroy();
       fail(err);
     };
 
@@ -153,7 +146,7 @@ function waitForConnect(
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(signal.reason instanceof Error ? signal.reason : new Error(`${label} aborted.`));
+      reject(toAbortError(signal, label));
       return;
     }
 
@@ -183,8 +176,8 @@ function waitForConnect(
 
     const onTimeout = (): void => onError(new SteamWebError(`${label} timed out.`));
     const onAbort = (): void => {
-      const err = signal?.reason instanceof Error ? signal.reason : new Error(`${label} aborted.`);
-      socket.destroy(err);
+      const err = toAbortError(signal, label);
+      socket.destroy();
       onError(err);
     };
 
@@ -219,7 +212,7 @@ export async function openHttpConnectTunnel(
 ): Promise<net.Socket> {
   assertSafeTargetHost(targetHost);
   if (signal?.aborted) {
-    throw signal.reason instanceof Error ? signal.reason : new Error("Proxy CONNECT aborted.");
+    throw toAbortError(signal, "Proxy CONNECT");
   }
 
   const socket: net.Socket =
@@ -286,10 +279,6 @@ export function encodeSocks5Address(host: string): Buffer {
 
   if (ipVersion === 6) {
     const halves = bare.split("::");
-    if (halves.length > 2) {
-      throw new SteamWebError(`Invalid IPv6 address: ${bare}`);
-    }
-
     const expandSide = (side: string): string[] => {
       if (!side) return [];
       const parts = side.split(":");
@@ -306,10 +295,6 @@ export function encodeSocks5Address(host: string): Buffer {
     const left = expandSide(halves[0] ?? "");
     const right = halves.length === 2 ? expandSide(halves[1] ?? "") : [];
     const missing = 8 - left.length - right.length;
-    if (missing < 0 || (halves.length === 1 && missing !== 0)) {
-      throw new SteamWebError(`Invalid IPv6 address: ${bare}`);
-    }
-
     const groups = [...left, ...Array<string>(missing).fill("0"), ...right];
     const buf = Buffer.alloc(17);
     buf[0] = 0x04;
@@ -335,7 +320,7 @@ export async function openSocks5Tunnel(
 ): Promise<net.Socket> {
   assertSafeTargetHost(targetHost);
   if (signal?.aborted) {
-    throw signal.reason instanceof Error ? signal.reason : new Error("SOCKS5 CONNECT aborted.");
+    throw toAbortError(signal, "SOCKS5 CONNECT");
   }
 
   const socket = net.connect({ host: proxy.host, port: proxy.port });
@@ -448,11 +433,39 @@ function openProxyTunnel(
     : openHttpConnectTunnel(proxy, targetHost, targetPort, timeoutMs, signal);
 }
 
-function attachIdleUnref(agent: http.Agent | https.Agent, idleMs: number): void {
+export function attachIdleUnref(agent: http.Agent | https.Agent, idleMs: number): void {
   agent.on("free", (socket: net.Socket) => {
     socket.setTimeout(idleMs);
     socket.unref();
   });
+}
+
+function toError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+function createTlsSessionCache(maxEntries = MAX_TLS_SESSIONS) {
+  const sessions = new Map<string, Buffer>();
+
+  return {
+    get(key: string): Buffer | undefined {
+      return sessions.get(key);
+    },
+    set(key: string, session: Buffer): void {
+      if (sessions.has(key)) {
+        sessions.delete(key);
+      } else if (sessions.size >= maxEntries) {
+        const oldest = sessions.keys().next().value;
+        if (oldest !== undefined) {
+          sessions.delete(oldest);
+        }
+      }
+      sessions.set(key, session);
+    },
+    clear(): void {
+      sessions.clear();
+    },
+  };
 }
 
 function createHttpProxyAgent(proxy: ProxyConfiguration, timeoutMs: number): http.Agent {
@@ -480,7 +493,7 @@ function createHttpProxyAgent(proxy: ProxyConfiguration, timeoutMs: number): htt
         callback?.(null, socket);
       },
       (err: unknown) => {
-        callback?.(err instanceof Error ? err : new Error(String(err)));
+        callback?.(toError(err));
       },
     );
     return undefined;
@@ -490,7 +503,11 @@ function createHttpProxyAgent(proxy: ProxyConfiguration, timeoutMs: number): htt
   return agent;
 }
 
-function createHttpsProxyAgent(proxy: ProxyConfiguration, timeoutMs: number): https.Agent {
+function createHttpsProxyAgent(
+  proxy: ProxyConfiguration,
+  timeoutMs: number,
+  tlsSessions: ReturnType<typeof createTlsSessionCache>,
+): https.Agent {
   const agent = new https.Agent({
     keepAlive: true,
     keepAliveMsecs: DEFAULT_KEEP_ALIVE_MS,
@@ -514,13 +531,19 @@ function createHttpsProxyAgent(proxy: ProxyConfiguration, timeoutMs: number): ht
         : net.isIP(targetHost) === 0
           ? targetHost
           : undefined;
+    const cacheKey = `${servername ?? targetHost}:${targetPort}`;
     const signal = options.signal;
 
     openProxyTunnel(proxy, targetHost, targetPort, timeoutMs, signal).then(
       async (tunnel) => {
+        const cachedSession = tlsSessions.get(cacheKey);
         const tlsSocket = tls.connect({
           socket: tunnel,
           servername,
+          ...(cachedSession ? { session: cachedSession } : {}),
+        });
+        tlsSocket.on("session", (session) => {
+          tlsSessions.set(cacheKey, session);
         });
         try {
           await waitForConnect(
@@ -534,11 +557,11 @@ function createHttpsProxyAgent(proxy: ProxyConfiguration, timeoutMs: number): ht
           callback?.(null, tlsSocket);
         } catch (err) {
           tlsSocket.destroy();
-          callback?.(err instanceof Error ? err : new Error(String(err)));
+          callback?.(toError(err));
         }
       },
       (err: unknown) => {
-        callback?.(err instanceof Error ? err : new Error(String(err)));
+        callback?.(toError(err));
       },
     );
     return undefined;
@@ -548,200 +571,26 @@ function createHttpsProxyAgent(proxy: ProxyConfiguration, timeoutMs: number): ht
   return agent;
 }
 
-function normalizeHeaders(raw: unknown): http.OutgoingHttpHeaders {
-  const out: http.OutgoingHttpHeaders = {};
-  if (!raw) return out;
-
-  if (Array.isArray(raw)) {
-    for (let i = 0; i + 1 < raw.length; i += 2) {
-      const key = String(raw[i]).toLowerCase();
-      const val = String(raw[i + 1]);
-      const existing = out[key];
-      if (existing === undefined) {
-        out[key] = val;
-      } else if (Array.isArray(existing)) {
-        existing.push(val);
-      } else {
-        out[key] = [String(existing), val];
-      }
-    }
-    return out;
-  }
-
-  if (typeof raw === "object") {
-    for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
-      if (val === undefined) continue;
-      const lower = key.toLowerCase();
-      out[lower] = Array.isArray(val) ? val.map(String) : String(val);
-    }
-  }
-
-  return out;
-}
-
-function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === "function"
-  );
-}
-
-function waitForDrain(req: http.ClientRequest): Promise<void> {
-  return new Promise((resolve) => {
-    const done = (): void => {
-      req.removeListener("drain", done);
-      req.removeListener("close", done);
-      req.removeListener("error", done);
-      resolve();
-    };
-    req.once("drain", done);
-    req.once("close", done);
-    req.once("error", done);
-  });
-}
-
 /**
- * Zero-dependency keep-alive Fetch dispatcher that tunnels HTTP/HTTPS requests through
- * an HTTP, HTTPS, or SOCKS5 proxy using only Node.js built-in networking modules.
+ * Creates a keep-alive HTTP/HTTPS agent pair that tunnels traffic through an HTTP, HTTPS,
+ * or SOCKS5 proxy using only Node.js built-in networking modules, with TLS session resumption.
  */
-export class ProxyFetchDispatcher {
-  private readonly httpAgent: http.Agent;
-  private readonly httpsAgent: https.Agent;
+export function createProxyAgents(
+  proxy: ProxyConfiguration,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): ProxyAgentPair {
+  validateProxyConfiguration(proxy);
+  const tlsSessions = createTlsSessionCache();
+  const httpAgent = createHttpProxyAgent(proxy, timeoutMs);
+  const httpsAgent = createHttpsProxyAgent(proxy, timeoutMs, tlsSessions);
 
-  constructor(proxy: ProxyConfiguration, timeoutMs = 30_000) {
-    validateProxyConfiguration(proxy);
-    this.httpAgent = createHttpProxyAgent(proxy, timeoutMs);
-    this.httpsAgent = createHttpsProxyAgent(proxy, timeoutMs);
-  }
-
-  dispatch(opts: DispatchOptions, handler: DispatchHandler): boolean {
-    const url = new URL(opts.path, opts.origin);
-    const isHttps = url.protocol === "https:";
-    const headers = normalizeHeaders(opts.headers);
-    const method = opts.method ?? "GET";
-    const reqAbort = new AbortController();
-
-    let errored = false;
-    const emitError = (err: unknown): void => {
-      if (errored) return;
-      errored = true;
-      handler.onError?.(err instanceof Error ? err : new Error(String(err)));
-    };
-
-    const req = (isHttps ? https : http).request({
-      protocol: url.protocol,
-      hostname: url.hostname,
-      port: url.port ? Number(url.port) : isHttps ? 443 : 80,
-      path: `${url.pathname}${url.search}`,
-      method,
-      headers,
-      agent: isHttps ? this.httpsAgent : this.httpAgent,
-      signal: reqAbort.signal,
-    });
-
-    req.on("socket", (socket: net.Socket) => {
-      // Clear any idle keep-alive timer and re-ref while actively serving a request.
-      socket.setTimeout(0);
-      socket.ref();
-    });
-
-    const abort = (err?: Error): void => {
-      const reason = err ?? new Error("Request aborted");
-      reqAbort.abort(reason);
-      req.destroy(reason);
-    };
-
-    handler.onConnect?.(abort);
-
-    req.once("error", emitError);
-
-    req.once("response", (res) => {
-      let completed = false;
-      res.once("error", emitError);
-      res.once("aborted", () => {
-        if (!completed) {
-          emitError(new Error("Response aborted prematurely"));
-        }
-      });
-      res.once("close", () => {
-        if (!completed && !errored) {
-          emitError(new Error("Response closed prematurely"));
-        }
-      });
-
-      const rawHeaders: Buffer[] = [];
-      for (const h of res.rawHeaders) {
-        rawHeaders.push(Buffer.from(h, "latin1"));
-      }
-
-      const keepReading = handler.onHeaders?.(
-        res.statusCode ?? 500,
-        rawHeaders,
-        () => res.resume(),
-        res.statusMessage ?? "",
-      );
-      if (keepReading === false) {
-        res.pause();
-      }
-
-      res.on("data", (chunk: Buffer) => {
-        if (handler.onData?.(chunk) === false) {
-          res.pause();
-        }
-      });
-
-      res.once("end", () => {
-        completed = true;
-        const trailers: Buffer[] = [];
-        for (const t of res.rawTrailers) {
-          trailers.push(Buffer.from(t, "latin1"));
-        }
-        handler.onComplete?.(trailers);
-      });
-    });
-
-    const body = opts.body;
-    if (body === null || body === undefined) {
-      req.end();
-    } else if (typeof body === "string" || body instanceof Uint8Array) {
-      req.end(body);
-    } else if (isAsyncIterable(body)) {
-      void (async () => {
-        try {
-          for await (const chunk of body) {
-            if (req.destroyed) break;
-            const buf =
-              typeof chunk === "string" || chunk instanceof Uint8Array
-                ? chunk
-                : Buffer.from(chunk as ArrayBuffer);
-            if (!req.write(buf)) {
-              await waitForDrain(req);
-            }
-          }
-          if (!req.destroyed) {
-            req.end();
-          }
-        } catch (err) {
-          req.destroy(err instanceof Error ? err : new Error(String(err)));
-        }
-      })();
-    } else {
-      req.end();
-    }
-
-    return true;
-  }
-
-  /**
-   * Immediately destroys all idle keep-alive proxy sockets owned by this dispatcher.
-   */
-  close(): void {
-    this.httpAgent.destroy();
-    this.httpsAgent.destroy();
-  }
-
-  [Symbol.dispose](): void {
-    this.close();
-  }
+  return {
+    httpAgent,
+    httpsAgent,
+    close(): void {
+      tlsSessions.clear();
+      httpAgent.destroy();
+      httpsAgent.destroy();
+    },
+  };
 }

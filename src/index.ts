@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 
+import { type HttpRequestBody, type HttpResponse, NodeHttpClient } from "./http-client.js";
 import {
   assertCookieNotExpired,
   assertValidSteamId,
@@ -12,14 +13,12 @@ import {
   parseJsonSafely,
   parseRetryAfterSeconds,
 } from "./parsers.js";
-import { ProxyFetchDispatcher } from "./proxy-dispatcher.js";
 import SteamWebError, { type SteamWebErrorOptions } from "./SteamWebError.js";
 import type {
   AjaxResponse,
   AvatarImage,
   AvatarUploadResponse,
   FarmableGame,
-  FetchDispatcher,
   FinalizeloginRes,
   InventoryResponse,
   Item,
@@ -35,14 +34,11 @@ export type {
   AvatarImage,
   AvatarUploadResponse,
   FarmableGame,
-  FetchDispatcher,
-  FetchOptions,
   FinalizeloginRes,
   InventoryAsset,
   InventoryDescription,
   InventoryResponse,
   Item,
-  Notifications,
   Options,
   Payload,
   PrivacySettings,
@@ -51,7 +47,7 @@ export type {
   RequestOptions,
   Session,
 } from "./types.js";
-export { ERRORS, ProxyFetchDispatcher, SteamWebError, type SteamWebErrorOptions };
+export { ERRORS, SteamWebError, type SteamWebErrorOptions };
 
 const STEAM_COMMUNITY_ORIGIN = "https://steamcommunity.com";
 const STEAM_LOGIN_ORIGIN = "https://login.steampowered.com";
@@ -104,7 +100,12 @@ function toCommentPermissionLevel(value: unknown): string {
   return COMMENT_PERMISSION_LEVELS[value as ProfilePrivacy];
 }
 
-interface InternalRequestInit extends RequestInit {
+interface InternalRequestInit {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: HttpRequestBody;
+  redirect?: "manual" | "follow";
+  signal?: AbortSignal;
   includeAuth?: boolean;
   referer?: string;
   detectLoginRedirect?: boolean;
@@ -187,35 +188,33 @@ export default class SteamWeb {
   private readonly cookies = new Map<string, string>();
   private cookieHeader = "";
   private authLock: Promise<void> = Promise.resolve();
-  private readonly dispatcher?: FetchDispatcher;
-  private readonly ownedDispatcher?: ProxyFetchDispatcher;
+  private readonly http: NodeHttpClient;
   private readonly timeoutMs: number;
   private readonly pageDelayMs: number;
 
   constructor(private readonly options?: Options) {
-    if (this.options?.proxy && this.options?.dispatcher) {
-      throw new SteamWebError("Cannot specify both proxy and dispatcher options.");
+    const timeoutMs = this.options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new SteamWebError("timeoutMs must be a positive finite number.");
     }
     const pageDelayMs = this.options?.pageDelayMs ?? DEFAULT_PAGE_DELAY_MS;
     if (!Number.isFinite(pageDelayMs) || pageDelayMs < 0) {
       throw new SteamWebError("pageDelayMs must be a non-negative finite number.");
     }
-    this.timeoutMs = this.options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.timeoutMs = timeoutMs;
     this.pageDelayMs = pageDelayMs;
-    if (this.options?.proxy) {
-      this.ownedDispatcher = new ProxyFetchDispatcher(this.options.proxy, this.timeoutMs);
-      this.dispatcher = this.ownedDispatcher as unknown as FetchDispatcher;
-    } else {
-      this.dispatcher = this.options?.dispatcher;
-    }
+    this.http = new NodeHttpClient({
+      ...(this.options?.proxy ? { proxy: this.options.proxy } : {}),
+      timeoutMs: this.timeoutMs,
+    });
   }
 
   /**
-   * Immediately closes any idle keep-alive proxy sockets created from `options.proxy`.
-   * Leaves caller-supplied `options.dispatcher` untouched and does not clear cookies or log out.
+   * Immediately closes any idle keep-alive sockets created for this client.
+   * Does not clear session cookies or log out.
    */
   close(): void {
-    this.ownedDispatcher?.close();
+    this.http.close();
   }
 
   [Symbol.dispose](): void {
@@ -299,7 +298,7 @@ export default class SteamWeb {
           referer: `${STEAM_COMMUNITY_ORIGIN}/`,
           signal: options?.signal,
         });
-        this.discardBody(res);
+        res.discard();
       } finally {
         this.clearCookies();
         this.steamid = "";
@@ -385,7 +384,7 @@ export default class SteamWeb {
     const url = `${STEAM_COMMUNITY_ORIGIN}/profiles/${this.steamid}/inventory/json/${INVENTORY_APP_ID}/${INVENTORY_CONTEXT_ID}`;
     const res = await this.request(url, { signal: options?.signal });
     if (res.status === 403) {
-      this.discardBody(res);
+      res.discard();
       throw new SteamWebError(ERRORS.NOT_LOGGEDIN);
     }
     this.validateRes(res);
@@ -655,7 +654,7 @@ export default class SteamWeb {
     return true;
   }
 
-  private applyResponseCookiesIfSteamCommunity(url: string, res: Response): boolean {
+  private applyResponseCookiesIfSteamCommunity(url: string, res: HttpResponse): boolean {
     try {
       if (new URL(url).hostname !== "steamcommunity.com") {
         return false;
@@ -663,15 +662,11 @@ export default class SteamWeb {
     } catch {
       return false;
     }
-    const setCookies = res.headers.getSetCookie?.();
-    if (!setCookies || setCookies.length === 0) {
+    const setCookies = res.headers.getSetCookie();
+    if (setCookies.length === 0) {
       return false;
     }
     return this.applySetCookies(setCookies);
-  }
-
-  private discardBody(res: Response): void {
-    void res.body?.cancel().catch(() => {});
   }
 
   private assertAjaxSuccess(text: string): void {
@@ -690,7 +685,7 @@ export default class SteamWeb {
     assertCookieNotExpired(steamLoginSecure);
   }
 
-  private async request(url: string, init: InternalRequestInit = {}): Promise<Response> {
+  private async request(url: string, init: InternalRequestInit = {}): Promise<HttpResponse> {
     const {
       includeAuth = true,
       referer,
@@ -698,7 +693,8 @@ export default class SteamWeb {
       headers: customHeaders,
       signal,
       redirect,
-      ...rest
+      method = "GET",
+      body,
     } = init;
     const checkLoginRedirect = detectLoginRedirect ?? includeAuth;
     const headers = new Headers(customHeaders);
@@ -708,8 +704,8 @@ export default class SteamWeb {
       if (this.cookieHeader) {
         headers.set("Cookie", this.cookieHeader);
       }
-      const method = rest.method?.toUpperCase();
-      if (method && method !== "GET" && method !== "HEAD") {
+      const upperMethod = method.toUpperCase();
+      if (upperMethod !== "GET" && upperMethod !== "HEAD") {
         headers.set("Origin", STEAM_COMMUNITY_ORIGIN);
       }
       if (referer) {
@@ -720,19 +716,14 @@ export default class SteamWeb {
     const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
     const effectiveSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
-    // For authenticated requests without explicit redirect: "manual", handle redirects manually
-    // so a 302 to /login fails fast without downloading the login HTML over the proxy.
+    // For unauthenticated or explicitly manual requests, perform a single hop.
     if (!includeAuth || redirect === "manual") {
-      const fetchInit: RequestInit = {
-        ...rest,
-        headers,
+      const res = await this.http.send(url, {
+        method,
+        headers: Object.fromEntries(headers.entries()),
+        ...(body !== undefined ? { body } : {}),
         signal: effectiveSignal,
-        ...(redirect ? { redirect } : {}),
-      };
-      if (this.dispatcher) {
-        fetchInit.dispatcher = this.dispatcher;
-      }
-      const res = await fetch(url, fetchInit);
+      });
       if (includeAuth) {
         this.applyResponseCookiesIfSteamCommunity(url, res);
       }
@@ -740,27 +731,18 @@ export default class SteamWeb {
     }
 
     let currentUrl = url;
-    let currentMethod = rest.method;
-    let currentBody = rest.body;
+    let currentMethod = method;
+    let currentBody = body;
     const currentHeaders = new Headers(headers);
 
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-      const fetchInit: RequestInit = {
-        ...rest,
+      const res = await this.http.send(currentUrl, {
         method: currentMethod,
-        body: currentBody,
-        headers: currentHeaders,
+        headers: Object.fromEntries(currentHeaders.entries()),
+        ...(currentBody !== undefined ? { body: currentBody } : {}),
         signal: effectiveSignal,
-        redirect: "manual",
-      };
-      if (this.dispatcher) {
-        fetchInit.dispatcher = this.dispatcher;
-      }
-
-      const res = await fetch(currentUrl, fetchInit);
-      const cookiesUpdated = includeAuth
-        ? this.applyResponseCookiesIfSteamCommunity(currentUrl, res)
-        : false;
+      });
+      const cookiesUpdated = this.applyResponseCookiesIfSteamCommunity(currentUrl, res);
       if (
         res.status !== 301 &&
         res.status !== 302 &&
@@ -776,7 +758,7 @@ export default class SteamWeb {
         return res;
       }
 
-      this.discardBody(res);
+      res.discard();
 
       let nextUrl: URL;
       let prevUrl: URL;
@@ -807,7 +789,7 @@ export default class SteamWeb {
         }
       }
 
-      const upperMethod = currentMethod?.toUpperCase() ?? "GET";
+      const upperMethod = currentMethod.toUpperCase();
       if (
         res.status === 303 ||
         ((res.status === 301 || res.status === 302) && upperMethod === "POST")
@@ -824,21 +806,21 @@ export default class SteamWeb {
     throw new SteamWebError("Too many redirects from Steam.");
   }
 
-  private validateRes(res: Response): void {
+  private validateRes(res: HttpResponse): void {
     if (res.status === 429) {
       const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get("retry-after"));
-      this.discardBody(res);
+      res.discard();
       throw new SteamWebError(ERRORS.RATE_LIMIT, {
         statusCode: 429,
         ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
       });
     }
     if (res.status === 401) {
-      this.discardBody(res);
+      res.discard();
       throw new SteamWebError(ERRORS.NOT_LOGGEDIN, { statusCode: 401 });
     }
-    if (!res.ok) {
-      this.discardBody(res);
+    if (res.status < 200 || res.status >= 300) {
+      res.discard();
       throw new SteamWebError(`Request failed with HTTP status ${res.status}.`, {
         statusCode: res.status,
       });

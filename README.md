@@ -14,7 +14,7 @@ npm i @steamlab/steam-web
 - Login using access_token.
 - Login using refresh_token.
 - Re-use previous session.
-- Proxy support via Node.js native `fetch` `dispatcher`.
+- Proxy support built directly on Node.js core `node:http` / `node:https` / `node:zlib` (HTTP, HTTPS, and SOCKS5) with keep-alive tunnel reuse, TLS session resumption, and automatic `zstd`/`br`/`gzip`/`deflate` compression.
 - Built-in safeguards: atomic serialized `login()`/`setSession()`/`logout()`, `Retry-After` parsing on HTTP 429 (`SteamWebError.retryAfterSeconds`), HTTP 200 Steam error/maintenance page detection (`ERRORS.STEAM_ERROR`), badge pagination pacing (`pageDelayMs`, default `500` ms), and `Set-Cookie` tracking on `steamcommunity.com` responses.
 
 ## Usage
@@ -33,7 +33,7 @@ const session = await steamWeb.login(token);
 
 ### connect through proxy (built-in, zero dependencies)
 
-Pass the same `proxy` object shape used by `@steamlab/steam-client`. `steam-web` uses a lightweight built-in keep-alive tunnel dispatcher (`http`, `https`, and `socks5`) with zero runtime dependencies.
+Pass the same `proxy` object shape used by `@steamlab/steam-client`. `steam-web` uses a lightweight built-in keep-alive tunnel transport (`http`, `https`, and `socks5`) with zero runtime dependencies.
 
 ```javascript
 import SteamWeb from "@steamlab/steam-web";
@@ -52,11 +52,9 @@ try {
   const session = await steamWeb.login(token);
   const games = await steamWeb.getFarmableGames();
 } finally {
-  steamWeb.close(); // closes idle keep-alive proxy sockets (also supports `using`)
+  steamWeb.close(); // closes idle keep-alive sockets (also supports `using`)
 }
 ```
-
-You can still pass a custom `dispatcher?: FetchDispatcher` (e.g. `undici`'s `ProxyAgent` or `fetch-socks`'s `socksDispatcher`) instead of `proxy`. Do not pass both `proxy` and `dispatcher`.
 
 ### Re-use previous session to skip login
 
@@ -77,8 +75,8 @@ await steamWeb.setSession(session);
   setSession(session: Session): Promise<void>;
 
   /**
-   * Immediately closes idle keep-alive proxy sockets created from `options.proxy`.
-   * Leaves caller-supplied `options.dispatcher` untouched and keeps session cookies.
+   * Immediately closes idle keep-alive sockets created for this client.
+   * Keeps session cookies loaded.
    */
   close(): void;
 
@@ -145,7 +143,7 @@ Unit tests run without network access or credentials:
 npm test
 ```
 
-Integration tests hit live `steamcommunity.com` endpoints and load tokens from `.env` using Node's built-in `--env-file-if-exists` flag (requires Node 22.12+):
+Integration tests hit live `steamcommunity.com` endpoints and load tokens from `.env` using Node's built-in `--env-file-if-exists` flag (requires Node 22.15+):
 
 ```sh
 cp .env.example .env

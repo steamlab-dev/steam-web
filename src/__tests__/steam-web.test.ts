@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { decodeHtmlEntities, getAttr, hasClass, scanHtml } from "../html.js";
+import { type HttpResponse, NodeHttpClient } from "../http-client.js";
 import SteamWeb, { ERRORS, type PrivacySettings, type Session, SteamWebError } from "../index.js";
 
 function createFakeJwt(payload: Record<string, unknown>): string {
@@ -24,6 +25,18 @@ const samplePrivacy: PrivacySettings = {
   playtime: "private",
   friendsList: "public",
 };
+
+function mockHttpResponse(
+  body: string | null,
+  init: { status?: number; headers?: ConstructorParameters<typeof Headers>[0] } = {},
+): HttpResponse {
+  return {
+    status: init.status ?? 200,
+    headers: new Headers(init.headers),
+    text: async () => body ?? "",
+    discard: () => {},
+  };
+}
 
 async function createAuthenticatedInstance(): Promise<SteamWeb> {
   const s = new SteamWeb();
@@ -238,7 +251,7 @@ describe("SteamWeb unit tests", () => {
         exp: Math.floor(Date.now() / 1000) + 3600,
         note: "subjects?>>>???___---",
       });
-      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      const fetchSpy = vi.spyOn(NodeHttpClient.prototype, "send");
 
       const s = new SteamWeb();
       const session = await s.login(token);
@@ -265,9 +278,9 @@ describe("SteamWeb unit tests", () => {
       );
 
       const fetchSpy = vi
-        .spyOn(globalThis, "fetch")
+        .spyOn(NodeHttpClient.prototype, "send")
         .mockResolvedValueOnce(
-          new Response(
+          mockHttpResponse(
             JSON.stringify({
               steamID: sampleSession.steamid,
               redir: "https://steamcommunity.com/login/home/?goto=",
@@ -287,7 +300,10 @@ describe("SteamWeb unit tests", () => {
           ),
         )
         .mockResolvedValueOnce(
-          new Response(JSON.stringify({ result: 1 }), { status: 200, headers: setTokenHeaders }),
+          mockHttpResponse(JSON.stringify({ result: 1 }), {
+            status: 200,
+            headers: setTokenHeaders,
+          }),
         );
 
       const s = new SteamWeb();
@@ -303,7 +319,7 @@ describe("SteamWeb unit tests", () => {
 
   describe("setSession (offline validation)", () => {
     it("rejects invalid steamid before calling fetch", async () => {
-      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      const fetchSpy = vi.spyOn(NodeHttpClient.prototype, "send");
       const s = new SteamWeb();
 
       await expect(
@@ -313,7 +329,7 @@ describe("SteamWeb unit tests", () => {
     });
 
     it("rejects missing steamLoginSecure cookie offline with NotLoggedIn", async () => {
-      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      const fetchSpy = vi.spyOn(NodeHttpClient.prototype, "send");
       const s = new SteamWeb();
 
       await expect(
@@ -323,7 +339,7 @@ describe("SteamWeb unit tests", () => {
     });
 
     it("rejects expired embedded JWT inside steamLoginSecure offline with TokenExpired", async () => {
-      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      const fetchSpy = vi.spyOn(NodeHttpClient.prototype, "send");
       const expiredJwt = createFakeJwt({
         sub: sampleSession.steamid,
         aud: ["web"],
@@ -350,8 +366,8 @@ describe("SteamWeb unit tests", () => {
       });
       const encoded = encodeURIComponent(`${sampleSession.steamid}||${validJwt}`);
       const fetchSpy = vi
-        .spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(new Response("<div></div>", { status: 200 }));
+        .spyOn(NodeHttpClient.prototype, "send")
+        .mockResolvedValueOnce(mockHttpResponse("<div></div>", { status: 200 }));
 
       const s = new SteamWeb();
       await s.setSession({
@@ -369,8 +385,7 @@ describe("SteamWeb unit tests", () => {
       expect(fetchSpy).not.toHaveBeenCalled();
 
       await s.getAvatarFrame();
-      const replacedHeader =
-        (fetchSpy.mock.calls[0]?.[1]?.headers as Headers | undefined)?.get("Cookie") ?? "";
+      const replacedHeader = fetchSpy.mock.calls[0]?.[1]?.headers?.cookie ?? "";
       expect(replacedHeader).not.toContain("stale=");
       expect(replacedHeader).not.toContain("extra=");
       expect(replacedHeader).toContain("fresh=1");
@@ -390,9 +405,9 @@ describe("SteamWeb unit tests", () => {
       );
       headers.append("set-cookie", "stale=deleted; Max-Age=0; Path=/");
 
-      vi.spyOn(globalThis, "fetch")
+      vi.spyOn(NodeHttpClient.prototype, "send")
         .mockResolvedValueOnce(
-          new Response(
+          mockHttpResponse(
             JSON.stringify({
               steamID: sampleSession.steamid,
               redir: "https://steamcommunity.com/login/home/?goto=",
@@ -408,7 +423,7 @@ describe("SteamWeb unit tests", () => {
           ),
         )
         .mockResolvedValueOnce(
-          new Response(JSON.stringify({ result: 1 }), { status: 200, headers }),
+          mockHttpResponse(JSON.stringify({ result: 1 }), { status: 200, headers }),
         );
 
       const s = new SteamWeb();
@@ -421,8 +436,8 @@ describe("SteamWeb unit tests", () => {
   it("logout posts to steamcommunity.com/login/logout/, clears session, and blocks further calls", async () => {
     const s = await createAuthenticatedInstance();
     const fetchSpy = vi
-      .spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(new Response(null, { status: 302 }));
+      .spyOn(NodeHttpClient.prototype, "send")
+      .mockResolvedValueOnce(mockHttpResponse(null, { status: 302 }));
 
     await s.logout();
 
@@ -479,9 +494,9 @@ describe("SteamWeb unit tests", () => {
       `;
 
       const fetchSpy = vi
-        .spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(new Response(page1, { status: 200 }))
-        .mockResolvedValueOnce(new Response(page2, { status: 200 }));
+        .spyOn(NodeHttpClient.prototype, "send")
+        .mockResolvedValueOnce(mockHttpResponse(page1, { status: 200 }))
+        .mockResolvedValueOnce(mockHttpResponse(page2, { status: 200 }));
 
       const games = await s.getFarmableGames();
       expect(games).toEqual([
@@ -506,12 +521,12 @@ describe("SteamWeb unit tests", () => {
 
     it("throws NotLoggedIn on login HTML, HTTP 401, and RateLimitExceeded on HTTP 429", async () => {
       const s = await createAuthenticatedInstance();
-      vi.spyOn(globalThis, "fetch")
+      vi.spyOn(NodeHttpClient.prototype, "send")
         .mockResolvedValueOnce(
-          new Response('<a class="global_action_link">Login</a>', { status: 200 }),
+          mockHttpResponse('<a class="global_action_link">Login</a>', { status: 200 }),
         )
-        .mockResolvedValueOnce(new Response("", { status: 429 }))
-        .mockResolvedValueOnce(new Response("", { status: 401 }));
+        .mockResolvedValueOnce(mockHttpResponse("", { status: 429 }))
+        .mockResolvedValueOnce(mockHttpResponse("", { status: 401 }));
 
       await expect(s.getFarmableGames()).rejects.toMatchObject({
         name: "steam-web",
@@ -531,14 +546,14 @@ describe("SteamWeb unit tests", () => {
   describe("getAvatarFrame", () => {
     it("returns the frame image src when present and null when absent", async () => {
       const s = await createAuthenticatedInstance();
-      vi.spyOn(globalThis, "fetch")
+      vi.spyOn(NodeHttpClient.prototype, "send")
         .mockResolvedValueOnce(
-          new Response(
+          mockHttpResponse(
             '<div class="profile_avatar_frame"><img src="https://cdn.example/frame.png" /></div>',
             { status: 200 },
           ),
         )
-        .mockResolvedValueOnce(new Response("<div>no frame</div>", { status: 200 }));
+        .mockResolvedValueOnce(mockHttpResponse("<div>no frame</div>", { status: 200 }));
 
       await expect(s.getAvatarFrame()).resolves.toBe("https://cdn.example/frame.png");
       await expect(s.getAvatarFrame()).resolves.toBeNull();
@@ -575,8 +590,8 @@ describe("SteamWeb unit tests", () => {
       };
 
       const fetchSpy = vi
-        .spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(new Response(JSON.stringify(response), { status: 200 }));
+        .spyOn(NodeHttpClient.prototype, "send")
+        .mockResolvedValueOnce(mockHttpResponse(JSON.stringify(response), { status: 200 }));
 
       const items = await s.getCardsInventory();
       expect(items).toEqual([
@@ -607,11 +622,11 @@ describe("SteamWeb unit tests", () => {
 
     it("returns [] for empty inventory and throws NotLoggedIn on 403 or private profile", async () => {
       const s = await createAuthenticatedInstance();
-      vi.spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }))
-        .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      vi.spyOn(NodeHttpClient.prototype, "send")
+        .mockResolvedValueOnce(mockHttpResponse(JSON.stringify({ success: true }), { status: 200 }))
+        .mockResolvedValueOnce(mockHttpResponse(null, { status: 403 }))
         .mockResolvedValueOnce(
-          new Response(JSON.stringify({ success: false, Error: "This profile is private." }), {
+          mockHttpResponse(JSON.stringify({ success: false, Error: "This profile is private." }), {
             status: 200,
           }),
         );
@@ -631,7 +646,7 @@ describe("SteamWeb unit tests", () => {
   describe("changeAvatar", () => {
     it("rejects empty, non-buffer, oversized, and non-JPEG/PNG bytes before calling fetch", async () => {
       const s = await createAuthenticatedInstance();
-      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      const fetchSpy = vi.spyOn(NodeHttpClient.prototype, "send");
 
       await expect(s.changeAvatar("not-a-buffer" as unknown as Uint8Array)).rejects.toMatchObject({
         name: "steam-web",
@@ -655,9 +670,9 @@ describe("SteamWeb unit tests", () => {
     it("uploads valid JPEG and PNG buffers directly in a single POST", async () => {
       const s = await createAuthenticatedInstance();
       const fetchSpy = vi
-        .spyOn(globalThis, "fetch")
+        .spyOn(NodeHttpClient.prototype, "send")
         .mockResolvedValueOnce(
-          new Response(
+          mockHttpResponse(
             JSON.stringify({
               images: {
                 "0": "https://cdn.example/0.jpg",
@@ -672,7 +687,7 @@ describe("SteamWeb unit tests", () => {
           ),
         )
         .mockResolvedValueOnce(
-          new Response(
+          mockHttpResponse(
             JSON.stringify({
               images: {
                 "0": "https://cdn.example/0.png",
@@ -710,8 +725,8 @@ describe("SteamWeb unit tests", () => {
 
     it("throws NotLoggedIn when Steam rejects the upload response", async () => {
       const s = await createAuthenticatedInstance();
-      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-        new Response(JSON.stringify({ success: false }), { status: 200 }),
+      vi.spyOn(NodeHttpClient.prototype, "send").mockResolvedValueOnce(
+        mockHttpResponse(JSON.stringify({ success: false }), { status: 200 }),
       );
 
       await expect(s.changeAvatar(samplePng)).rejects.toMatchObject({
@@ -725,10 +740,10 @@ describe("SteamWeb unit tests", () => {
     it("sends all privacy fields explicitly and handles optional commentPermission", async () => {
       const s = await createAuthenticatedInstance();
       const fetchSpy = vi
-        .spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(new Response('{"success":true}', { status: 200 }))
-        .mockResolvedValueOnce(new Response('{"success":true}', { status: 200 }))
-        .mockResolvedValueOnce(new Response('{"success":true}', { status: 200 }));
+        .spyOn(NodeHttpClient.prototype, "send")
+        .mockResolvedValueOnce(mockHttpResponse('{"success":true}', { status: 200 }))
+        .mockResolvedValueOnce(mockHttpResponse('{"success":true}', { status: 200 }))
+        .mockResolvedValueOnce(mockHttpResponse('{"success":true}', { status: 200 }));
 
       await s.changePrivacy(samplePrivacy);
       const firstForm = fetchSpy.mock.calls[0]?.[1]?.body as FormData;
@@ -753,7 +768,7 @@ describe("SteamWeb unit tests", () => {
 
     it("rejects invalid privacy values before calling fetch", async () => {
       const s = await createAuthenticatedInstance();
-      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      const fetchSpy = vi.spyOn(NodeHttpClient.prototype, "send");
 
       await expect(
         s.changePrivacy({ ...samplePrivacy, inventory: "invalid" as PrivacySettings["inventory"] }),
@@ -769,11 +784,11 @@ describe("SteamWeb unit tests", () => {
 
     it("parses JSON responses safely and rejects invalid HTML responses with NotLoggedIn", async () => {
       const s = await createAuthenticatedInstance();
-      vi.spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(new Response('{ "success" : 1 }', { status: 200 }))
-        .mockResolvedValueOnce(new Response("<html>login</html>", { status: 200 }))
-        .mockResolvedValueOnce(new Response('{"success":true}', { status: 200 }))
-        .mockResolvedValueOnce(new Response('{"success":0}', { status: 200 }));
+      vi.spyOn(NodeHttpClient.prototype, "send")
+        .mockResolvedValueOnce(mockHttpResponse('{ "success" : 1 }', { status: 200 }))
+        .mockResolvedValueOnce(mockHttpResponse("<html>login</html>", { status: 200 }))
+        .mockResolvedValueOnce(mockHttpResponse('{"success":true}', { status: 200 }))
+        .mockResolvedValueOnce(mockHttpResponse('{"success":0}', { status: 200 }));
 
       await expect(s.clearAliases()).resolves.toBeUndefined();
       await expect(s.clearAliases()).rejects.toMatchObject({
@@ -805,8 +820,8 @@ describe("SteamWeb unit tests", () => {
         </body></html>
       `;
       const fetchSpy1 = vi
-        .spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(new Response(emptyPage1, { status: 200 }));
+        .spyOn(NodeHttpClient.prototype, "send")
+        .mockResolvedValueOnce(mockHttpResponse(emptyPage1, { status: 200 }));
 
       await expect(s.getFarmableGames()).resolves.toEqual([]);
       expect(fetchSpy1).toHaveBeenCalledTimes(1);
@@ -830,8 +845,8 @@ describe("SteamWeb unit tests", () => {
         </body></html>
       `;
       const fetchSpy2 = vi
-        .spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(new Response(mixedPage1, { status: 200 }));
+        .spyOn(NodeHttpClient.prototype, "send")
+        .mockResolvedValueOnce(mockHttpResponse(mixedPage1, { status: 200 }));
 
       const games = await s.getFarmableGames();
       expect(games).toHaveLength(1);
@@ -842,21 +857,21 @@ describe("SteamWeb unit tests", () => {
     it("fails fast on 302 redirect to /login and follows same-origin vanity redirects", async () => {
       const s = await createAuthenticatedInstance();
       const fetchSpy = vi
-        .spyOn(globalThis, "fetch")
+        .spyOn(NodeHttpClient.prototype, "send")
         .mockResolvedValueOnce(
-          new Response(null, {
+          mockHttpResponse(null, {
             status: 302,
             headers: { location: "https://steamcommunity.com/login/home/?goto=%2Fbadges" },
           }),
         )
         .mockResolvedValueOnce(
-          new Response(null, {
+          mockHttpResponse(null, {
             status: 302,
             headers: { location: "/id/myvanity/badges?l=english&p=1" },
           }),
         )
         .mockResolvedValueOnce(
-          new Response(`<html><body><a class="global_action_link">Profile</a></body></html>`, {
+          mockHttpResponse(`<html><body><a class="global_action_link">Profile</a></body></html>`, {
             status: 200,
           }),
         );
@@ -877,14 +892,14 @@ describe("SteamWeb unit tests", () => {
     it("converts POST to GET without body on 302 redirect", async () => {
       const s = await createAuthenticatedInstance();
       const fetchSpy = vi
-        .spyOn(globalThis, "fetch")
+        .spyOn(NodeHttpClient.prototype, "send")
         .mockResolvedValueOnce(
-          new Response(null, {
+          mockHttpResponse(null, {
             status: 302,
             headers: { location: "https://steamcommunity.com/profiles/76561197960410044/ok" },
           }),
         )
-        .mockResolvedValueOnce(new Response('{"success":1}', { status: 200 }));
+        .mockResolvedValueOnce(mockHttpResponse('{"success":1}', { status: 200 }));
 
       await expect(s.changePrivacy(samplePrivacy)).resolves.toBeUndefined();
       expect(fetchSpy).toHaveBeenCalledTimes(2);
@@ -923,10 +938,10 @@ describe("SteamWeb unit tests", () => {
       `;
 
       const fetchSpy = vi
-        .spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(new Response(farmableHtml, { status: 200 }))
-        .mockResolvedValueOnce(new Response(doneHtml, { status: 200 }))
-        .mockResolvedValueOnce(new Response(noCardsHtml, { status: 200 }));
+        .spyOn(NodeHttpClient.prototype, "send")
+        .mockResolvedValueOnce(mockHttpResponse(farmableHtml, { status: 200 }))
+        .mockResolvedValueOnce(mockHttpResponse(doneHtml, { status: 200 }))
+        .mockResolvedValueOnce(mockHttpResponse(noCardsHtml, { status: 200 }));
 
       await expect(s.getGameCardDrops(620)).resolves.toEqual({
         name: "Portal 2",
@@ -967,25 +982,28 @@ describe("SteamWeb unit tests", () => {
 
       const controller = new AbortController();
       controller.abort(new Error("cancelled"));
-      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (_url, init) => {
-        if (init?.signal?.aborted) {
-          throw init.signal.reason;
-        }
-        return new Response("<div></div>", { status: 200 });
-      });
+      const fetchSpy = vi
+        .spyOn(NodeHttpClient.prototype, "send")
+        .mockImplementationOnce(async (_url, init) => {
+          if (init?.signal?.aborted) {
+            throw init.signal.reason;
+          }
+          return mockHttpResponse("<div></div>", { status: 200 });
+        });
       await expect(s.getFarmableGames({ signal: controller.signal })).rejects.toThrow("cancelled");
       expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
 
-    it("rejects specifying both proxy and dispatcher and closes owned proxy without clearing session", async () => {
-      const fakeDispatcher = { dispatch: vi.fn() };
-      expect(
-        () =>
-          new SteamWeb({
-            proxy: { protocol: "http", host: "127.0.0.1", port: 8080 },
-            dispatcher: fakeDispatcher as unknown as NonNullable<RequestInit["dispatcher"]>,
-          }),
-      ).toThrow("Cannot specify both proxy and dispatcher options.");
+    it("validates timeoutMs and closes owned proxy agents without clearing session", async () => {
+      expect(() => new SteamWeb({ timeoutMs: 0 })).toThrow(
+        "timeoutMs must be a positive finite number.",
+      );
+      expect(() => new SteamWeb({ timeoutMs: -100 })).toThrow(
+        "timeoutMs must be a positive finite number.",
+      );
+      expect(() => new SteamWeb({ timeoutMs: Number.NaN })).toThrow(
+        "timeoutMs must be a positive finite number.",
+      );
 
       const s = new SteamWeb({ proxy: { protocol: "socks5", host: "127.0.0.1", port: 1080 } });
       await s.setSession(sampleSession);
@@ -1004,8 +1022,8 @@ describe("SteamWeb unit tests", () => {
         exp: Math.floor(Date.now() / 1000) + 3600,
       });
 
-      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-        new Response(JSON.stringify({ success: false, error: 5 }), { status: 200 }),
+      vi.spyOn(NodeHttpClient.prototype, "send").mockResolvedValueOnce(
+        mockHttpResponse(JSON.stringify({ success: false, error: 5 }), { status: 200 }),
       );
 
       const s = new SteamWeb();
@@ -1024,7 +1042,9 @@ describe("SteamWeb unit tests", () => {
         aud: ["web"],
         exp: Math.floor(Date.now() / 1000) + 3600,
       });
-      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(null, { status: 302 }));
+      vi.spyOn(NodeHttpClient.prototype, "send").mockResolvedValueOnce(
+        mockHttpResponse(null, { status: 302 }),
+      );
 
       await Promise.all([s.login(validJwt), s.logout()]);
       expect(s.hasValidSession()).toBe(false);
@@ -1032,22 +1052,22 @@ describe("SteamWeb unit tests", () => {
 
     it("throws SteamCommunityError on HTTP 200 error/maintenance pages and empty bodies", async () => {
       const s = await createAuthenticatedInstance();
-      vi.spyOn(globalThis, "fetch")
+      vi.spyOn(NodeHttpClient.prototype, "send")
         .mockResolvedValueOnce(
-          new Response('<div class="error_ctn"><h3>Sorry!</h3></div>', { status: 200 }),
+          mockHttpResponse('<div class="error_ctn"><h3>Sorry!</h3></div>', { status: 200 }),
         )
         .mockResolvedValueOnce(
-          new Response('<div class="profile_fatalerror">Error</div>', { status: 200 }),
+          mockHttpResponse('<div class="profile_fatalerror">Error</div>', { status: 200 }),
         )
         .mockResolvedValueOnce(
-          new Response(
+          mockHttpResponse(
             '<div id="message"><h2>An error was encountered while processing</h2></div>',
             {
               status: 200,
             },
           ),
         )
-        .mockResolvedValueOnce(new Response("   ", { status: 200 }));
+        .mockResolvedValueOnce(mockHttpResponse("   ", { status: 200 }));
 
       await expect(s.getFarmableGames()).rejects.toMatchObject({
         name: "steam-web",
@@ -1070,10 +1090,12 @@ describe("SteamWeb unit tests", () => {
     it("parses Retry-After (seconds and HTTP-date) on HTTP 429 responses", async () => {
       const s = await createAuthenticatedInstance();
       const futureDate = new Date(Date.now() + 90_000).toUTCString();
-      vi.spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(new Response("", { status: 429, headers: { "retry-after": "120" } }))
+      vi.spyOn(NodeHttpClient.prototype, "send")
         .mockResolvedValueOnce(
-          new Response("", { status: 429, headers: { "retry-after": futureDate } }),
+          mockHttpResponse("", { status: 429, headers: { "retry-after": "120" } }),
+        )
+        .mockResolvedValueOnce(
+          mockHttpResponse("", { status: 429, headers: { "retry-after": futureDate } }),
         );
 
       await expect(s.getFarmableGames()).rejects.toMatchObject({
@@ -1121,9 +1143,9 @@ describe("SteamWeb unit tests", () => {
           </body></html>
         `;
         const fetchSpy = vi
-          .spyOn(globalThis, "fetch")
-          .mockResolvedValueOnce(new Response(page1, { status: 200 }))
-          .mockResolvedValueOnce(new Response(page2, { status: 200 }));
+          .spyOn(NodeHttpClient.prototype, "send")
+          .mockResolvedValueOnce(mockHttpResponse(page1, { status: 200 }))
+          .mockResolvedValueOnce(mockHttpResponse(page2, { status: 200 }));
 
         const promise = s.getFarmableGames();
         await vi.advanceTimersByTimeAsync(100);
@@ -1144,15 +1166,15 @@ describe("SteamWeb unit tests", () => {
       updatedHeaders.append("set-cookie", "sessionid=newsession999; Path=/");
 
       const fetchSpy = vi
-        .spyOn(globalThis, "fetch")
+        .spyOn(NodeHttpClient.prototype, "send")
         .mockResolvedValueOnce(
-          new Response('<a class="global_action_link">Profile</a>', {
+          mockHttpResponse('<a class="global_action_link">Profile</a>', {
             status: 200,
             headers: updatedHeaders,
           }),
         )
         .mockResolvedValueOnce(
-          new Response(
+          mockHttpResponse(
             JSON.stringify({ success: true, images: { full: "https://cdn.example/a.png" } }),
             { status: 200 },
           ),
@@ -1174,17 +1196,17 @@ describe("SteamWeb unit tests", () => {
       clearHeaders.append("set-cookie", "sessionid=deleted; Max-Age=0; Path=/");
 
       const fetchSpy = vi
-        .spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(new Response(null, { status: 302, headers: clearHeaders }))
+        .spyOn(NodeHttpClient.prototype, "send")
+        .mockResolvedValueOnce(mockHttpResponse(null, { status: 302, headers: clearHeaders }))
         .mockResolvedValueOnce(
-          new Response('<a class="global_action_link">Profile</a>', { status: 200 }),
+          mockHttpResponse('<a class="global_action_link">Profile</a>', { status: 200 }),
         );
 
       await s.getFarmableGames();
 
       expect(fetchSpy).toHaveBeenCalledTimes(2);
-      const secondHeaders = fetchSpy.mock.calls[1]?.[1]?.headers as Headers | undefined;
-      expect(secondHeaders?.has("Cookie")).toBe(false);
+      const secondHeaders = fetchSpy.mock.calls[1]?.[1]?.headers;
+      expect(secondHeaders?.cookie).toBeUndefined();
       expect(s.hasValidSession()).toBe(false);
     });
 
@@ -1198,22 +1220,22 @@ describe("SteamWeb unit tests", () => {
 
       const s = await createAuthenticatedInstance();
       const fetchSpy = vi
-        .spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(new Response("server error", { status: 500 }))
+        .spyOn(NodeHttpClient.prototype, "send")
+        .mockResolvedValueOnce(mockHttpResponse("server error", { status: 500 }))
         .mockResolvedValueOnce(
-          new Response(null, { status: 302, headers: { location: "http://[::invalid" } }),
+          mockHttpResponse(null, { status: 302, headers: { location: "http://[::invalid" } }),
         )
         .mockResolvedValueOnce(
-          new Response(null, {
+          mockHttpResponse(null, {
             status: 302,
             headers: { location: "https://other.example/dest" },
           }),
         )
         .mockResolvedValueOnce(
-          new Response('<a class="global_action_link">Profile</a>', { status: 200 }),
+          mockHttpResponse('<a class="global_action_link">Profile</a>', { status: 200 }),
         )
         .mockResolvedValue(
-          new Response(null, {
+          mockHttpResponse(null, {
             status: 302,
             headers: { location: "https://steamcommunity.com/profiles/76561197960410044/loop" },
           }),
@@ -1231,10 +1253,10 @@ describe("SteamWeb unit tests", () => {
       });
 
       await expect(s.getFarmableGames()).resolves.toEqual([]);
-      const crossOriginHeaders = fetchSpy.mock.calls[3]?.[1]?.headers as Headers | undefined;
-      expect(crossOriginHeaders?.has("Cookie")).toBe(false);
-      expect(crossOriginHeaders?.has("Origin")).toBe(false);
-      expect(crossOriginHeaders?.has("Referer")).toBe(false);
+      const crossOriginHeaders = fetchSpy.mock.calls[3]?.[1]?.headers;
+      expect(crossOriginHeaders?.cookie).toBeUndefined();
+      expect(crossOriginHeaders?.origin).toBeUndefined();
+      expect(crossOriginHeaders?.referer).toBeUndefined();
 
       await expect(s.getFarmableGames()).rejects.toMatchObject({
         name: "steam-web",
@@ -1247,8 +1269,8 @@ describe("SteamWeb unit tests", () => {
       const backing = Buffer.concat([Buffer.from("prefix"), sampleJpeg, Buffer.from("suffix")]);
       const sliced = new Uint8Array(backing.buffer, backing.byteOffset + 6, sampleJpeg.byteLength);
 
-      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-        new Response(
+      const fetchSpy = vi.spyOn(NodeHttpClient.prototype, "send").mockResolvedValueOnce(
+        mockHttpResponse(
           JSON.stringify({
             success: true,
             images: { full: "https://cdn.example/sliced.jpg" },
@@ -1270,6 +1292,92 @@ describe("SteamWeb unit tests", () => {
         message: ERRORS.NOT_LOGGEDIN,
       });
       expect(s.hasValidSession()).toBe(true);
+    });
+
+    it("covers refresh_token login failure branches, inventory errors, sleep abort, and logout failure cleanup", async () => {
+      const refreshToken = createFakeJwt({
+        sub: sampleSession.steamid,
+        aud: ["web", "renew"],
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      });
+      const validFinalize = JSON.stringify({
+        steamID: sampleSession.steamid,
+        redir: "https://steamcommunity.com/login/home/?goto=",
+        primary_domain: "steamcommunity.com",
+        transfer_info: [
+          {
+            url: "https://steamcommunity.com/login/settoken",
+            params: { nonce: "n", auth: "a" },
+          },
+        ],
+      });
+
+      const sendSpy = vi
+        .spyOn(NodeHttpClient.prototype, "send")
+        .mockResolvedValueOnce(mockHttpResponse("not-json", { status: 200 }))
+        .mockResolvedValueOnce(
+          mockHttpResponse(JSON.stringify({ steamID: sampleSession.steamid, transfer_info: [] }), {
+            status: 200,
+          }),
+        )
+        .mockResolvedValueOnce(mockHttpResponse(validFinalize, { status: 200 }))
+        .mockResolvedValueOnce(mockHttpResponse("bad-settoken", { status: 200 }))
+        .mockResolvedValueOnce(mockHttpResponse(validFinalize, { status: 200 }))
+        .mockResolvedValueOnce(mockHttpResponse(JSON.stringify({ result: 5 }), { status: 200 }))
+        .mockResolvedValueOnce(mockHttpResponse(validFinalize, { status: 200 }))
+        .mockResolvedValueOnce(mockHttpResponse(JSON.stringify({ result: 1 }), { status: 200 }));
+
+      const s = new SteamWeb({ pageDelayMs: 500 });
+      await expect(s.login(refreshToken)).rejects.toThrow(
+        "Invalid response from Steam finalizelogin.",
+      );
+      await expect(s.login(refreshToken)).rejects.toThrow(
+        "Steam finalizelogin response did not include transfer_info.",
+      );
+      await expect(s.login(refreshToken)).rejects.toThrow("Invalid response from Steam settoken.");
+      await expect(s.login(refreshToken)).rejects.toThrow(
+        "Steam token transfer failed with EResult 5.",
+      );
+      await expect(s.login(refreshToken)).rejects.toThrow(
+        "Steam did not return a steamLoginSecure cookie.",
+      );
+
+      await s.setSession(sampleSession);
+      sendSpy
+        .mockResolvedValueOnce(mockHttpResponse("invalid-json", { status: 200 }))
+        .mockResolvedValueOnce(
+          mockHttpResponse(JSON.stringify({ success: false, Error: "Temporary failure" }), {
+            status: 200,
+          }),
+        );
+      await expect(s.getCardsInventory()).rejects.toThrow("Invalid inventory response from Steam.");
+      await expect(s.getCardsInventory()).rejects.toThrow("Temporary failure");
+
+      const page1 = `
+        <html><body>
+          <a class="global_action_link">Profile</a>
+          <a class="pagelink" href="?p=2">2</a>
+          <div class="badge_row">
+            <a class="badge_row_overlay" href="https://steamcommunity.com/profiles/76561197960410044/gamecards/440/"></a>
+            <div class="badge_title">TF2</div>
+            <div class="progress_info_bold">1 card drop remaining</div>
+          </div>
+        </body></html>
+      `;
+      const controller = new AbortController();
+      sendSpy.mockResolvedValueOnce(mockHttpResponse(page1, { status: 200 }));
+      const timer = setTimeout(() => controller.abort(new Error("sleep-aborted")), 20);
+      try {
+        await expect(s.getFarmableGames({ signal: controller.signal })).rejects.toThrow(
+          "sleep-aborted",
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+
+      sendSpy.mockRejectedValueOnce(new Error("network down"));
+      await expect(s.logout()).rejects.toThrow("network down");
+      expect(s.hasValidSession()).toBe(false);
     });
   });
 });

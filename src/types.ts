@@ -1,5 +1,3 @@
-export type FetchDispatcher = NonNullable<RequestInit["dispatcher"]>;
-
 export interface ProxyConfiguration {
   host: string;
   port: number;
@@ -14,13 +12,8 @@ export interface RequestOptions {
 
 export interface Options {
   proxy?: ProxyConfiguration;
-  dispatcher?: FetchDispatcher;
   timeoutMs?: number;
   pageDelayMs?: number;
-}
-
-export interface FetchOptions extends RequestInit {
-  headers: Headers;
 }
 
 export interface Session {
@@ -117,19 +110,4 @@ export interface Payload {
   per: number;
   ip_subject: string;
   ip_confirmer: string;
-}
-
-export interface Notifications {
-  notifications: {
-    "1": number;
-    "2": number;
-    "3": number;
-    "4": number;
-    "5": number;
-    "6": number;
-    "8": number;
-    "9": number;
-    "10": number;
-    "11": number;
-  };
 }
